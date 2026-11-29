@@ -278,13 +278,26 @@ def format_audit(entry: dict, content: bool = False) -> str:
         parts.append(f"{entry.get('launch')} " + ("verified" if entry.get("verified") else
                                                   "still running: " + ", ".join(map(str, left))))
     if entry.get("event") == "audit_trimmed":
-        parts.append(f"dropped_bytes {entry.get('dropped_bytes')}")
+        parts.append(_trim_summary(entry))
     if content:
         if "request" in entry:
             parts.append("request " + json.dumps(entry["request"], separators=(",", ":")))
         if "response_text" in entry:
             parts.append("response " + str(entry["response_text"]))
     return safe_text("  ".join(parts))
+
+
+def _trim_summary(note: dict) -> str:
+    """What the audit log's cap has dropped. Notes written before trims were ranked carry only bytes."""
+    if note.get("dropped_lines") is None:
+        return f"dropped_bytes {note.get('dropped_bytes')}: older lines were dropped, alerts among them perhaps"
+    alerts, severe = note.get("dropped_alerts") or 0, note.get("dropped_severe") or 0
+    what = (f"{note['dropped_lines']} lines ({note.get('dropped_bytes')} bytes) dropped in {note.get('trims')} "
+            f"trim(s) since {note.get('since')}")
+    if not alerts and not severe:
+        return f"{what}, all routine: every alert, finding, exec refusal, launch and stop is still here"
+    return (f"{what}, including {alerts} alert(s) and {severe} finding, exec refusal, launch or stop line(s): "
+            "the oldest of those are gone")
 
 
 def cmd_audit(cfg: Config, args) -> int:
@@ -476,8 +489,7 @@ def _print_evidence(report: dict, cov) -> None:
     else:
         print(f"  period      {audit['first']} to {audit['last']}, {audit['records']} records")
         for trim in audit["trimmed"]:
-            print(f"  {_c('trimmed', '33')}     older records were dropped at {trim['ts']} "
-                  f"({trim['dropped_bytes']} bytes): the period starts later than the first launch may have")
+            print(f"  {_c('trimmed', '33')}     {_trim_summary(trim)}")
         for row in audit["launches"][-10:]:
             stopped = row["stopped"] or "no stop recorded"
             print(f"  {row['launch']}  {row['started']}  {row['outcome']}, probe evidence {row['probe_coverage']}, "

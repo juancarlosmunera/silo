@@ -178,47 +178,95 @@ class KernelTests(unittest.TestCase):
                 self.assertEqual([event[3] for event in refusals], ["killed"])
                 self.assertIsNone(victim.poll(), "the supervisor killed a process that never called execve")
 
-    def test_audit_log_keeps_the_newest_lines_under_the_cap(self):
-        import os
-        import tempfile
-        from pathlib import Path
+    def write_all(self, lines, limit):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "audit.jsonl"
             fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
             try:
-                for n in range(30):
-                    execlock.append_audit_fd(fd, f'{{"n":{n}}}\n'.encode(), limit=80)
+                for line in lines:
+                    execlock.append_audit_fd(fd, line if isinstance(line, bytes) else json.dumps(line).encode(),
+                                             limit=limit)
                 os.lseek(fd, 0, os.SEEK_SET)
-                text = os.read(fd, 1 << 20)
+                text = os.read(fd, 1 << 22)
             finally:
                 os.close(fd)
-        self.assertLessEqual(len(text), 80)
-        self.assertTrue(text.startswith(b'{"event":"audit_trimmed"'))
-        self.assertTrue(text.endswith(b'{"n":29}\n'))
-        self.assertNotIn(b'"n":0', text)
-        # the lines that remain are whole JSON lines
-        for line in text.splitlines():
-            json.loads(line)
+        entries = [json.loads(line) for line in text.splitlines()]  # whole JSON lines only
+        return text, entries
+
+    def test_audit_log_keeps_the_newest_lines_under_the_cap(self):
+        text, entries = self.write_all([{"n": n} for n in range(300)], limit=2000)
+        self.assertLessEqual(len(text), 2000)
+        self.assertEqual(entries[0]["event"], "audit_trimmed")
+        self.assertEqual(entries[-1], {"n": 299})
+        kept = [e["n"] for e in entries[1:]]
+        self.assertEqual(kept, list(range(kept[0], 300)))  # a contiguous run of the newest
+        self.assertGreater(kept[0], 0)
+        self.assertEqual(entries[0]["dropped_lines"], kept[0])
+        self.assertEqual((entries[0]["dropped_alerts"], entries[0]["dropped_severe"]), (0, 0))
 
     def test_one_line_bigger_than_the_cap_is_kept(self):
-        import os
-        import tempfile
-        from pathlib import Path
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "audit.jsonl"
-            fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
-            try:
-                execlock.append_audit_fd(fd, b'{"n":1}\n', limit=80)
-                execlock.append_audit_fd(fd, b'{"big":"' + b"x" * 200 + b'"}\n', limit=80)
-                os.lseek(fd, 0, os.SEEK_SET)
-                text = os.read(fd, 1 << 20)
-            finally:
-                os.close(fd)
-        self.assertGreater(len(text), 80)
-        self.assertTrue(text.startswith(b'{"event":"audit_trimmed"'))
-        self.assertIn(b'"big":"', text)
-        for line in text.splitlines():
-            json.loads(line)
+        text, entries = self.write_all([b'{"n":1}\n', b'{"big":"' + b"x" * 3000 + b'"}\n'], limit=2000)
+        self.assertGreater(len(text), 2000)
+        self.assertEqual(entries[0]["event"], "audit_trimmed")
+        self.assertEqual(entries[1:], [{"big": "x" * 3000}])
+
+    def test_alerts_outlive_a_flood_of_ordinary_lines(self):
+        first = [
+            {"event": "launch", "launch": "launch-1", "outcome": "healthy"},
+            {"id": "a", "status": 200, "findings": [{"rule": "pipe-to-shell", "severity": "high"}]},
+            {"id": "b", "status": 404, "rejected": "route not allowed by silo"},
+            {"event": "exec_refused", "refused": 1},
+        ]
+        text, entries = self.write_all(first + [{"id": f"ok{n}", "status": 200} for n in range(500)], limit=3000)
+        self.assertLessEqual(len(text), 3000)
+        for entry in first:
+            self.assertIn(entry, entries)
+        self.assertEqual(entries[-1], {"id": "ok499", "status": 200})
+        self.assertNotIn({"id": "ok0", "status": 200}, entries)
+        self.assertEqual((entries[0]["dropped_alerts"], entries[0]["dropped_severe"]), (0, 0))
+
+    def test_findings_outlive_a_flood_of_rejections(self):
+        finding = {"id": "a", "status": 502, "rejected": "completion blocked by silo output policy",
+                   "findings": [{"rule": "reverse-shell", "severity": "high"}]}
+        flood = [{"id": f"r{n}", "status": 404, "rejected": "route not allowed by silo"} for n in range(400)]
+        text, entries = self.write_all([finding] + flood, limit=3000)
+        self.assertIn(finding, entries)
+        self.assertEqual(entries[-1], flood[-1])
+        self.assertGreater(entries[0]["dropped_alerts"], 0)
+        self.assertEqual(entries[0]["dropped_severe"], 0)
+
+    def test_the_severe_lines_go_last_and_the_note_says_so(self):
+        flood = [{"event": "exec_refused", "refused": n} for n in range(400)]
+        _text, entries = self.write_all(flood, limit=3000)
+        self.assertEqual(entries[-1], flood[-1])
+        self.assertGreater(entries[0]["dropped_severe"], 0)
+
+    def test_trims_fold_into_one_note(self):
+        _text, entries = self.write_all([{"n": n, "pad": "x" * 40} for n in range(2000)], limit=3000)
+        notes = [e for e in entries if e.get("event") == "audit_trimmed"]
+        self.assertEqual(len(notes), 1)
+        self.assertIs(entries[0], notes[0])
+        self.assertGreater(notes[0]["trims"], 1)
+        self.assertEqual(notes[0]["dropped_lines"] + len(entries) - 1, 2000)  # nothing lost without a count
+        self.assertLessEqual(notes[0]["since"], notes[0]["ts"])
+
+    def test_a_trim_leaves_room_so_the_next_lines_append(self):
+        writes = []
+        real = os.ftruncate
+        with mock.patch.object(execlock.os, "ftruncate", side_effect=lambda fd, n: (writes.append(n), real(fd, n))):
+            self.write_all([{"n": n} for n in range(600)], limit=4000)
+        self.assertLess(len(writes), 20)  # roughly one rewrite per quarter of the cap, not one per line
+
+    def test_rank_reads_only_the_top_level(self):
+        rank = execlock.audit_rank
+        self.assertEqual(rank(b'{"status":200,"request":{"findings":[1],"event":"launch","rejected":"x"}}'),
+                         execlock.ROUTINE)
+        self.assertEqual(rank(b'{"status":true}'), execlock.ROUTINE)
+        self.assertEqual(rank(b'{"status":499,"error":"client disconnected"}'), execlock.ALERT)
+        self.assertEqual(rank(b'{"dropped_keys":["choices[0].x"]}'), execlock.ALERT)
+        self.assertEqual(rank(b'{"findings":[]}'), execlock.ROUTINE)
+        self.assertEqual(rank(b'{"event":"stop","verified":true}'), execlock.SEVERE)
+        self.assertEqual(rank(b"not json"), execlock.ROUTINE)
 
     def test_refusals_are_recorded_one_by_one_then_sampled(self):
         lines = []

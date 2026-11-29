@@ -358,7 +358,8 @@ def summarize_audit(entries: list[dict]) -> dict:
         event, launch_id = entry.get("event"), entry.get("launch")
         linked = valid_id(launch_id) and launch_id.startswith("launch-")
         if event == "audit_trimmed":
-            trimmed.append({"ts": entry.get("ts"), "dropped_bytes": entry.get("dropped_bytes")})
+            trimmed.append({key: entry.get(key) for key in ("ts", "since", "trims", "dropped_bytes", "dropped_lines",
+                                                             "dropped_alerts", "dropped_severe")})
         elif event == "launch" and linked:
             r = row(launch_id)
             conditions = entry.get("conditions") if isinstance(entry.get("conditions"), dict) else {}

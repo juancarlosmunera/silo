@@ -167,7 +167,7 @@ What else counts as evidence, and of what:
 | `silo probe` on your host, and its record | The sandbox, as built on that host, under the recorded conditions |
 | The `sandbox` CI workflow | The same probes on GitHub's Ubuntu runners, for every change. Not your host, and no SELinux |
 | Unit tests | The implementation of each check, without Podman |
-| The audit log | What the gateway and the exec supervisor did, per launch, as far back as the 32 MiB cap keeps |
+| The audit log | What the gateway and the exec supervisor did, per launch. When the 32 MiB cap cuts it, routine lines go before alerts, and the cut is counted |
 | This document and THREAT_MODEL.md | The design. A description of a control is not evidence that it works |
 
 ## Requirements
@@ -293,10 +293,15 @@ with a deny-all content security policy. llama-server is started with its own we
 - **Limits.** Size caps both ways, one total deadline per request, bounded concurrency.
 - **Audit log.** One JSON line per request in `~/.local/state/silo/audit/`, mode 0600: hashes of
   what was sent and delivered, findings, tool-call names, and the launch the request was served by.
-  Launches and stops are recorded too ([Evidence](#evidence)). Prompts and completions are recorded only
-  with `log_content = true`. The file is capped at 32 MiB; once it passes that, the newest lines are
-  kept and a line records that older ones were dropped. `silo audit` prints the alerts. Exec
-  refusals from the sandbox are in the same file. Both writers lock the file.
+  Launches and stops are recorded too ([Evidence](#evidence)). Prompts and completions are recorded
+  only with `log_content = true`. Exec refusals from the sandbox are in the same file. Both writers
+  lock the file. `silo audit` prints the alerts.
+- **The audit log's cap.** The file is capped at 32 MiB. When it is full, it is cut back to 24 MiB.
+  Routine lines go first, then alerts (rejected requests, errors, removed fields), and last the
+  findings, exec refusals, launches and stops, oldest first in each group. A flood of ordinary
+  requests therefore cannot push an alert out. A flood of alerts can push out older lines of its own
+  group and the ones below it. One line at the top counts what every cut so far has dropped from
+  each group, and since when.
 
 Pointing a chat program at the gateway is [CLIENTS.md](CLIENTS.md).
 

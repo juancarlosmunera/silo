@@ -13,7 +13,8 @@ a short JSON description that names the container's first process. The superviso
   * refuses every later one with EPERM, or, with seccomp_action = "kill", kills the process that
     made the call, as a seccomp kill would;
   * records each refusal in silo's audit log (a sample of them once there are more than a hundred).
-    The log is capped; the gateway writes it too, and the two flock the file.
+    The log is capped, and a trim drops routine lines before alerts; the gateway writes it too, and
+    the two flock the file.
 
 The decision never looks at the arguments of the call, only at which call it is, so the usual
 objection to continuing a notified syscall (the target can change its arguments after they were
@@ -200,19 +201,75 @@ def _drop_privileges(uid: int, keep_kill: bool) -> None:
 REPORT_FIRST = 100       # refusals recorded one by one; after that one line per REPORT_EVERY
 REPORT_EVERY = 10_000    # so that a sandbox looping on execve cannot fill the disk through the logs
 # The gateway writes the same file. A client that loops on requests must not be able to fill the disk
-# either, so the file is rewritten down to the newest lines once it passes this size.
+# either, so once the file passes this size it is rewritten down to AUDIT_TRIM_TO of it. Trimming
+# further than needed means a full log is rewritten once every few megabytes, not on every line.
 AUDIT_MAX_BYTES = 32 << 20
+AUDIT_TRIM_TO = 0.75
+_NOTE_ROOM = 256  # bytes set aside for the trim note when working out what fits
+
+# What a trim drops first. Ordinary lines go before alerts, and alerts before the lines an incident
+# review starts from. Within a rank the oldest go first. A flood of any one kind can still push out
+# older lines of the same rank, but only after everything below it is gone.
+ROUTINE, ALERT, SEVERE = 0, 1, 2
+SEVERE_EVENTS = frozenset({"exec_refused", "launch", "stop"})
 
 
-def _trim_note(dropped: int) -> bytes:
-    return (json.dumps({"event": "audit_trimmed", "dropped_bytes": dropped}, separators=(",", ":")) + "\n").encode()
+def audit_rank(line: bytes) -> int:
+    """How long a line survives trimming. Only top-level keys count: a request recorded in full
+    (gateway.log_content) cannot promote its own line by carrying a key named like these."""
+    try:
+        entry = json.loads(line)
+    except ValueError:
+        return ROUTINE
+    if not isinstance(entry, dict):
+        return ROUTINE
+    if entry.get("findings") or entry.get("event") in SEVERE_EVENTS:
+        return SEVERE
+    status = entry.get("status")
+    if (entry.get("rejected") or entry.get("error") or entry.get("dropped_keys")
+            or (type(status) is int and status >= 400)):
+        return ALERT
+    return ROUTINE
+
+
+def _is_trim_note(line: bytes) -> dict | None:
+    if not line.startswith(b'{"event":"audit_trimmed"'):
+        return None
+    try:
+        entry = json.loads(line)
+    except ValueError:
+        return None
+    return entry if isinstance(entry, dict) and entry.get("event") == "audit_trimmed" else None
+
+
+def _count(note: dict, key: str) -> int:
+    value = note.get(key)
+    return value if type(value) is int and value >= 0 else 0
+
+
+def _trim_note(previous: list[dict], dropped: list[tuple[int, int, bytes]]) -> bytes:
+    """One note for every trim so far: the earlier notes are folded into it, never stacked."""
+    totals = {key: sum(_count(n, key) for n in previous)
+              for key in ("trims", "dropped_bytes", "dropped_lines", "dropped_alerts", "dropped_severe")}
+    totals["trims"] += 1
+    totals["dropped_bytes"] += sum(len(line) for _rank, _index, line in dropped)
+    totals["dropped_lines"] += len(dropped)
+    totals["dropped_alerts"] += sum(rank == ALERT for rank, _index, _line in dropped)
+    totals["dropped_severe"] += sum(rank == SEVERE for rank, _index, _line in dropped)
+    since = next((n["since"] for n in previous if isinstance(n.get("since"), str)), None)
+    now = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    note = {"event": "audit_trimmed", "ts": now, "since": since or now, **totals}
+    return (json.dumps(note, separators=(",", ":")) + "\n").encode()
 
 
 def append_audit_fd(fd: int, line: bytes, limit: int = AUDIT_MAX_BYTES) -> None:
     """Append one JSON line to the audit log, keeping the file at or under `limit` bytes.
 
-    Callers flock, including the gateway's own writer. The newest complete lines are kept. One
-    line may itself be larger than the cap (a request recorded in full); it is kept on its own.
+    Callers flock, including the gateway's own writer. When the file is full, routine lines are
+    dropped first, then alerts, then findings, exec refusals, launches and stops, oldest first in
+    each rank, until it is down to AUDIT_TRIM_TO of `limit`. A note at the top says how much of each
+    was dropped since the first trim. One line may itself be larger than the cap (a request recorded
+    in full); it is kept on its own.
     """
     if not line.endswith(b"\n"):
         line += b"\n"
@@ -225,17 +282,26 @@ def append_audit_fd(fd: int, line: bytes, limit: int = AUDIT_MAX_BYTES) -> None:
             return
         os.lseek(fd, 0, os.SEEK_SET)
         data = os.read(fd, size)
-        cuts = [index + 1 for index, byte in enumerate(data) if byte == 10]
-        cuts.append(len(data))  # keep nothing of the old file
-        chosen = len(data)
-        for cut in cuts:
-            if len(_trim_note(cut)) + (len(data) - cut) + len(line) <= limit:
-                chosen = cut
+        notes, lines = [], []
+        for index, old in enumerate(data.splitlines(keepends=True)):
+            note = _is_trim_note(old)
+            if note is not None:
+                notes.append(note)
+            else:
+                lines.append((audit_rank(old), index, old))
+        budget = int(limit * AUDIT_TRIM_TO) - _NOTE_ROOM - len(line)
+        total = sum(len(old) for _rank, _index, old in lines)
+        dropped = []
+        for item in sorted(lines, key=lambda item: (item[0], item[1])):  # lowest rank, then oldest
+            if total <= budget:
                 break
-        kept = data[chosen:]
+            dropped.append(item)
+            total -= len(item[2])
+        gone = {index for _rank, index, _old in dropped}
+        kept = b"".join(old for _rank, index, old in lines if index not in gone)
         os.ftruncate(fd, 0)
         os.lseek(fd, 0, os.SEEK_SET)
-        os.write(fd, _trim_note(chosen) + kept + line)
+        os.write(fd, _trim_note(notes, dropped) + kept + line)
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
 
