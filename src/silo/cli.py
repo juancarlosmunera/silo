@@ -10,7 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from silo import __version__, doctor, gateway, hostrules, intake, runtime, seccomp
+from silo import __version__, doctor, evidence, gateway, hostrules, intake, runtime, seccomp
 from silo.config import Config, ConfigError, default_config_path, load
 from silo.sandbox import HardeningError
 from silo.util import safe_text
@@ -48,6 +48,8 @@ def cmd_doctor(cfg: Config, args) -> int:
         egress = doctor.sealed_checks()
         sealed = not any(check.level == doctor.BAD for check in egress)
     checks = doctor.run_checks(cfg, sealed=sealed) + egress
+    if not any(check.name == "podman" for check in checks):  # no podman, nothing to have measured
+        checks.append(doctor.evidence_check(runtime.probe_coverage(cfg, runtime.conditions(cfg))))
     for check in checks:
         mark = {"ok": "✓", "warn": "!", "bad": "✗"}[check.level]
         print(f" {_c(mark, STATUS_COLORS[check.level])} {check.name:<38} {check.detail}")
@@ -164,8 +166,16 @@ def cmd_up(cfg: Config, args) -> int:
     # From here on SIGTERM unwinds like Ctrl-C, so an interrupted start still tears the sandbox down.
     signal.signal(signal.SIGTERM, stop)
     _announce(cfg)
-    _note(f"silo[{cfg.name}] starting {cfg.container_name} from {cfg.runtime.image}")
-    runtime.up(cfg, verify=not args.no_verify, full_verify=args.full_verify)
+    now = runtime.conditions(cfg)
+    cov = runtime.probe_coverage(cfg, now)
+    if cov.state in ("none", "changed"):  # a failed record stops the launch, with its own message
+        _note(f"silo[{cfg.name}] probe evidence: {safe_text(cov.summary())}")
+        _note(f"silo[{cfg.name}] run `silo probe` to measure the sandbox as it is now")
+    if cov.state != "failed" or args.accept_probe_failures:
+        _note(f"silo[{cfg.name}] starting {cfg.container_name} from {cfg.runtime.image}")
+    launch = runtime.up(cfg, verify=not args.no_verify, full_verify=args.full_verify, now=now, cov=cov,
+                        accept_probe_failures=args.accept_probe_failures)
+    _note(f"silo[{cfg.name}] launch {launch} (probe evidence: {cov.state}); audit lines carry this ID")
     if runtime.gvisor(cfg):
         _note(f"silo[{cfg.name}] model healthy on gVisor ({cfg.runtime.gvisor_platform}), reached through "
               f"{cfg.gvisor_socket_path} (socket directory locked)")
@@ -197,8 +207,15 @@ def cmd_gateway(cfg: Config, args) -> int:
 
 
 def cmd_down(cfg: Config, args) -> int:
-    print(f"{cfg.container_name}: {'stopped' if runtime.down(cfg) else 'not running'}")
-    return 0
+    was_running, left, notes = runtime.down(cfg)
+    print(f"{cfg.container_name}: {'stopped' if was_running else 'not running'}")
+    for item in left:
+        print(f" {_c('✗', '31')} still running: {item}")
+    for note in notes:
+        print(f" {_c('!', '33')} {note}")
+    if not left:
+        print(f" {_c('✓', '32')} checked: no container, connector, exec supervisor or runtime directory is left")
+    return 1 if left else 0
 
 
 def cmd_status(cfg: Config, args) -> int:
@@ -216,6 +233,10 @@ def interesting_audit(entry: dict) -> bool:
         return True
     if entry.get("event") in ("exec_refused", "audit_trimmed"):
         return True
+    if entry.get("event") == "launch":
+        return entry.get("outcome") != "healthy" or entry.get("probe_coverage") != "current"
+    if entry.get("event") == "stop":
+        return not entry.get("verified", True)
     status = entry.get("status")
     return isinstance(status, int) and status >= 400
 
@@ -231,7 +252,7 @@ def format_audit(entry: dict, content: bool = False) -> str:
         parts.append(f"{entry['method']} {entry['path']}")
     if entry.get("rejected"):
         parts.append(f"rejected: {entry['rejected']}")
-    elif entry.get("error"):
+    elif entry.get("error") and entry.get("event") != "launch":
         parts.append(f"error: {entry['error']}")
     findings = entry.get("findings")
     if isinstance(findings, list) and findings:
@@ -244,6 +265,18 @@ def format_audit(entry: dict, content: bool = False) -> str:
         parts.append("tools " + ", ".join(map(str, calls)))
     if entry.get("event") == "exec_refused":
         parts.append(f"pid {entry.get('pid')} {entry.get('outcome')}")
+        if str(entry.get("launch", "")).startswith("probe-"):
+            parts.append("(provoked by a probe run)")
+    if entry.get("event") == "launch":
+        parts.append(f"{entry.get('launch')} {entry.get('outcome')}, probe evidence {entry.get('probe_coverage')}")
+        if entry.get("accepted_probe_failures"):
+            parts.append("probe failures accepted")
+        if entry.get("error"):
+            parts.append(f"error: {entry['error']}")
+    if entry.get("event") == "stop":
+        left = entry.get("left_running") or []
+        parts.append(f"{entry.get('launch')} " + ("verified" if entry.get("verified") else
+                                                  "still running: " + ", ".join(map(str, left))))
     if entry.get("event") == "audit_trimmed":
         parts.append(f"dropped_bytes {entry.get('dropped_bytes')}")
     if content:
@@ -307,6 +340,10 @@ def cmd_pull(cfg: Config, args) -> int:
 def cmd_pull_update(cfg: Config, ref: str) -> int:
     _announce(cfg)
     result = runtime.pull_update(cfg, ref)
+    path = runtime.record_probe(cfg, run_id=result["run_id"], started=result["started"], baseline=False,
+                                results=result["results"], refusals=result["refusals"],
+                                probe_image=result["probe_image"], note=f"silo pull --update {ref}: "
+                                f"{result['probe_note']}")
     print(result["ref"])
     print(f"  new image ID:             {result['pin_by_id']}")
     if result["restored"]:
@@ -319,6 +356,7 @@ def cmd_pull_update(cfg: Config, ref: str) -> int:
     print(f"  probes:                   {result['probe_note']}")
     counts = {s: sum(r["status"] == s for r in result["results"]) for s in ("PASS", "FAIL", "WARN", "SKIP")}
     print("  " + "  ".join(f"{k}={v}" for k, v in counts.items()))
+    print(f"  record:                   {path}")
     for item in result["results"]:
         if item["status"] != "PASS":
             print(f"   {item['status']:<4} {safe_text(item['probe']):<30} {safe_text(item['detail'])}")
@@ -332,9 +370,13 @@ def cmd_pull_update(cfg: Config, ref: str) -> int:
 def cmd_probe(cfg: Config, args) -> int:
     if not args.json:
         _announce(cfg)
-    rc, results = runtime.probe(cfg, baseline=args.baseline)
+    run_id, started = evidence.new_id("probe"), evidence.now_utc()
+    rc, results, refusals = runtime.probe(cfg, baseline=args.baseline, run_id=run_id)
+    path = runtime.record_probe(cfg, run_id=run_id, started=started, baseline=args.baseline, results=results,
+                                refusals=refusals)
     if args.json:
         print(json.dumps(results, indent=2))
+        _note(f"silo[{cfg.name}] record: {path}")
         return rc
     title = "baseline (stock rootless podman)" if args.baseline else f"silo sandbox ({cfg.container_name})"
     print(f"escape probes — {title}\n")
@@ -344,8 +386,121 @@ def cmd_probe(cfg: Config, args) -> int:
             continue
         print(f" {_c(f'{status:<4}', STATUS_COLORS[status])} {safe_text(r['probe']):<30} {safe_text(r['detail'])}")
     counts = {s: sum(r["status"] == s for r in results) for s in ("PASS", "FAIL", "WARN", "SKIP")}
+    if not args.baseline:
+        print("\nclaims")
+        for claim in evidence.claim_results(results):
+            print(f" {_claim_mark(claim['verdict'])} {claim['claim']:<11} {claim['statement']}")
     print("\n" + "  ".join(f"{k}={v}" for k, v in counts.items()))
+    print(f"record: {path}")
     return rc
+
+
+def _claim_mark(verdict: str) -> str:
+    color = {"PASS": "32", "CURRENT": "32", "FAIL": "31", "FAILED": "31", "WARN": "33", "CHANGED": "33",
+             "NONE": "33"}.get(verdict, "90")
+    return _c(f"{verdict:<10}", color)
+
+
+def cmd_evidence(cfg: Config, args) -> int:
+    """The chain for this configuration: conditions, probe record, model manifest, operation, conclusion."""
+    now = runtime.conditions(cfg)
+    records = evidence.load_records(runtime.probe_records_dir(cfg))
+    cov = evidence.coverage(records, now)
+    record = next((r for p, r in records if p == cov.record), None)
+    audit = evidence.summarize_audit(evidence.read_audit(cfg.audit_log))
+    report = {
+        "silo": cfg.name,
+        "generated": evidence.now_utc(),
+        "conditions": now,
+        "probe_coverage": {"state": cov.state, "summary": cov.summary(), "changes": cov.changes,
+                           "failed": cov.failed},
+        "probe_record": None if record is None else {
+            "path": str(cov.record), "sha256": runtime.file_sha256(cov.record), "id": record["id"],
+            "finished": record.get("finished"), "operator": record.get("operator"), "counts": record["counts"],
+            "claims": record.get("claims"), "scope": record.get("scope"),
+            "exec_refusals_on_host": (record.get("corroboration") or {}).get("exec_refusals_on_host")},
+        "probe_records": len(records),
+        "audit_log": {"path": str(cfg.audit_log), "sha256": runtime.file_sha256(cfg.audit_log), **audit},
+        "conclusion": evidence.conclusion(cov),
+        "not_established": list(evidence.NOT_ESTABLISHED),
+        "note": "The SHA-256 values show whether these files changed after this report. They do not show "
+                "that what the files say is true or complete.",
+    }
+    if args.json:
+        print(json.dumps(report, indent=2))
+        return 0 if cov.state == "current" else 1
+    _print_evidence(report, cov)
+    return 0 if cov.state == "current" else 1
+
+
+def _print_evidence(report: dict, cov) -> None:
+    now = report["conditions"]
+    host, podman, box, images = now["host"], now["podman"], now["sandbox"], now["images"]
+    print(f"silo evidence: {report['silo']}  ({report['generated']})\n")
+    print("conditions now")
+    print(f"  host        {host['distribution']}, kernel {host['kernel']}, {host['arch']}")
+    print(f"  podman      {podman['version']}, {podman['oci_runtime_version'] or podman['oci_runtime']}, "
+          f"{'rootless' if podman['rootless'] else 'NOT rootless'}, {now['lsm']}")
+    kernel = f"gVisor ({box['gvisor_platform']})" if box["kernel"] == "gvisor" else "host kernel"
+    print(f"  sandbox     {kernel}, seccomp {box['seccomp_action']}, exec lock {'on' if box['exec_lock'] else 'off'}, "
+          f"gpu {box['gpu']}")
+    for label, role in (("images", "runtime"), ("", "probe")):
+        print(f"  {label:<12}{role:<8}{images[role]['ref']}  {images[role]['id'] or '(not present)'}")
+    print(f"  config      {now['config']['path'] or 'built-in defaults'}  {now['config']['sha256'] or ''}")
+    manifest = now["model_manifest"]
+    print(f"  model       " + (f"manifest {manifest['path']}, written {manifest['created']}" if manifest else
+                               "no manifest: `silo intake` has not been run"))
+
+    print("\nprobe evidence")
+    print(f"  {_claim_mark(cov.state.upper())} {safe_text(cov.summary())}")
+    rec = report["probe_record"]
+    if rec:
+        print(f"  record      {rec['path']}")
+        operator = rec["operator"] or {}
+        print(f"  run by      {operator.get('user')} on {operator.get('host')}, finished {rec['finished']}")
+        print("  counts      " + "  ".join(f"{k}={v}" for k, v in rec["counts"].items()))
+        if rec["exec_refusals_on_host"] is not None:
+            print(f"  host side   the exec supervisor recorded {rec['exec_refusals_on_host']} refusal(s) "
+                  "during the run")
+        for claim in rec["claims"] or []:
+            print(f"   {_claim_mark(claim['verdict'])} {claim['claim']:<11} {claim['statement']}")
+            for item in claim["not_passed"]:
+                print(f"   {'':<10} {'':<11} {safe_text(item)}")
+    for change in cov.changes:
+        print(f"  changed     {safe_text(change)}")
+
+    audit = report["audit_log"]
+    print("\noperation (audit log)")
+    if not audit["records"]:
+        print(f"  no records in {audit['path']}")
+    else:
+        print(f"  period      {audit['first']} to {audit['last']}, {audit['records']} records")
+        for trim in audit["trimmed"]:
+            print(f"  {_c('trimmed', '33')}     older records were dropped at {trim['ts']} "
+                  f"({trim['dropped_bytes']} bytes): the period starts later than the first launch may have")
+        for row in audit["launches"][-10:]:
+            stopped = row["stopped"] or "no stop recorded"
+            print(f"  {row['launch']}  {row['started']}  {row['outcome']}, probe evidence {row['probe_coverage']}, "
+                  f"{stopped}")
+            print(f"    {row['requests']} requests, {row['rejected']} rejected, {row['with_findings']} with findings, "
+                  f"{row['withheld']} withheld, {row['fields_removed']} with fields removed, "
+                  f"{row['tool_calls']} tool calls, {row['exec_refusals']} exec refusals")
+            for item in row["left_running"]:
+                print(f"    {_c('still running after stop', '31')}: {safe_text(item)}")
+        if len(audit["launches"]) > 10:
+            print(f"  ... {len(audit['launches']) - 10} earlier launches in the JSON report (--json)")
+        unlinked = audit["unlinked"]
+        if unlinked["requests"] or unlinked["exec_refusals"]:
+            print(f"  not linked to a launch: {unlinked['requests']} requests, {unlinked['exec_refusals']} exec "
+                  "refusal lines (written before launches were recorded, or with no sandbox running)")
+        if audit["probe_exec_refusals"]:
+            print(f"  probe runs: {audit['probe_exec_refusals']} exec refusals, provoked on purpose")
+
+    print("\nconclusion")
+    print(f"  {report['conclusion']}")
+    print("  This evidence does not establish:")
+    for item in report["not_established"]:
+        print(f"   - {item}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -375,8 +530,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--detach", action="store_true", help="start the sandbox only (run `silo gateway` separately)")
     s.add_argument("--full-verify", action="store_true", help="rehash every model file before launch")
     s.add_argument("--no-verify", action="store_true", help="skip manifest verification (not recommended)")
+    s.add_argument("--accept-probe-failures", action="store_true",
+                   help="start even though the newest probe record for these conditions has a failed probe "
+                        "(recorded in the audit log)")
     sub.add_parser("gateway", help="serve the gateway for an already running sandbox")
-    sub.add_parser("down", help="stop the model sandbox")
+    sub.add_parser("down", help="stop the model sandbox and check that nothing of it is left running")
     sub.add_parser("status", help="show sandbox status")
     s = sub.add_parser("logs", help="show model runtime logs (control characters escaped)")
     s.add_argument("-f", "--follow", action="store_true")
@@ -389,7 +547,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--content", action="store_true",
                    help="include prompts and completions (only present when gateway.log_content is on)")
     sub.add_parser("images", help="show the local runtime and probe images and how to pin them (no network)")
-    s = sub.add_parser("probe", help="run the escape-probe suite inside a sandbox")
+    s = sub.add_parser("evidence", help="show what was tested, under which conditions, and what happened since")
+    s.add_argument("--json", action="store_true", help="the same report as JSON, with SHA-256 of each file it cites")
+    s = sub.add_parser("probe", help="run the escape-probe suite inside a sandbox and keep the result as a record")
     s.add_argument("--baseline", action="store_true", help="run against a stock container for comparison")
     s.add_argument("--json", action="store_true")
     s.add_argument("-q", "--quiet", action="store_true", help="only show non-PASS results")
@@ -399,7 +559,7 @@ def build_parser() -> argparse.ArgumentParser:
 COMMANDS = {
     "doctor": cmd_doctor, "seccomp": cmd_seccomp, "nft": cmd_nft, "intake": cmd_intake, "verify": cmd_verify,
     "up": cmd_up, "gateway": cmd_gateway, "down": cmd_down, "status": cmd_status, "logs": cmd_logs,
-    "pull": cmd_pull, "images": cmd_images, "probe": cmd_probe, "audit": cmd_audit,
+    "pull": cmd_pull, "images": cmd_images, "probe": cmd_probe, "audit": cmd_audit, "evidence": cmd_evidence,
 }
 
 
@@ -408,6 +568,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         cfg = load(args.config)
         return COMMANDS[args.command](cfg, args)
+    except runtime.LaunchRefused as exc:  # nothing changes by retrying: a service manager should not
+        print(f"silo: {exc}", file=sys.stderr)
+        return 3
     except (ConfigError, runtime.LaunchError, hostrules.HostRuleError, HardeningError) as exc:
         print(f"silo: {exc}", file=sys.stderr)
         return 2

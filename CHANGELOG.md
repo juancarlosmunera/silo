@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- `silo probe` keeps each result as a record, with the conditions it was measured under: kernel,
+  Podman, OCI runtime, SELinux or AppArmor, seccomp settings, image IDs, and the config's and
+  manifest's SHA-256. The probes are grouped under testable claims. A claim with nothing that passed
+  is reported as not tested.
+- The exec-lock probe is checked against the host. A pass that the supervisor outside the sandbox
+  has no refusal on record for becomes a WARN.
+- `silo up` refuses to start when the newest probe record for the current conditions has a failed
+  probe (exit status 3; `--accept-probe-failures` overrides, and is recorded). It warns when the
+  conditions have changed since the last probe run, and `silo doctor` reports the same.
+- Every launch gets an ID. The audit log records each launch, healthy, failed or refused, with its
+  conditions. Gateway lines and exec refusals carry that ID. Refusals that a probe run provokes are
+  labelled as such.
+- `silo down` checks that the container, the connector, the exec supervisor and the runtime
+  directory are gone, and names what is left (exit status 1). It also says when something still
+  listens on the gateway port. The stop is recorded.
+- `silo evidence [--json]` reports the chain for a configuration: conditions now, the probe record
+  and whether it still applies, the claims, the model manifest, the audit log per launch, and a
+  conclusion that goes no further than the evidence.
+- The systemd unit does not restart a launch that silo refused (exit status 3).
 - The README is the short guide. Controls, measurements, settings and the code map are in
   [docs/REFERENCE.md](docs/REFERENCE.md).
 - The gateway forwards only the response fields it names. A string in any other field is removed,

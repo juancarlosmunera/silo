@@ -110,7 +110,9 @@ silo intake     # check the model folder and record a fingerprint of each file
 silo probe      # try to break out of the box, and show what was stopped
 ```
 
-`silo probe` is done when the last line says `FAIL=0`.
+`silo probe` is done when the summary says `FAIL=0`. It keeps the result, with the exact versions
+and settings it was measured under. If a probe fails, `silo up` will not start. If the host or the
+settings change, `silo up` and `silo doctor` tell you to probe again.
 
 **4. Start it.**
 
@@ -138,11 +140,12 @@ app must not do with the answer.
 | Command | What it does |
 |---|---|
 | `silo up` | Start the model and the door you talk to. |
-| `silo down` | Stop them. |
+| `silo down` | Stop them, and check that nothing is left running. |
 | `silo status` | Say whether the box is running. |
 | `silo logs` | Show the model's log, with odd characters made safe to print. |
 | `silo audit` | Show alerts. Your prompts stay out of this view unless you ask with `--content`. |
 | `silo doctor` | Check the computer and the config again. |
+| `silo evidence` | Show what was tested, under which conditions, and what happened since. For a reviewer. |
 
 Every command, including the ones that print a firewall rule or a syscall profile, is in the
 [reference](docs/REFERENCE.md#commands).

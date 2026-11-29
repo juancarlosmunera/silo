@@ -139,6 +139,18 @@ def gvisor_checks(cfg: Config) -> tuple[str | None, list[Check]]:
     return version, checks
 
 
+def evidence_check(cov) -> Check:
+    """Whether the newest probe result still describes the sandbox (a silo.evidence.Coverage)."""
+    if cov.state == "current":
+        return Check("probe evidence", OK, cov.summary())
+    if cov.state == "failed":
+        return Check("probe evidence", BAD, cov.summary(),
+                     "fix the cause and run `silo probe` again; until then `silo up` refuses to start")
+    changes = cov.changes[:4] + ([f"and {len(cov.changes) - 4} more"] if len(cov.changes) > 4 else [])
+    detail = (f"made under different conditions: {'; '.join(changes)}" if cov.state == "changed" else cov.summary())
+    return Check("probe evidence", WARN, detail, "silo probe")
+
+
 def run_checks(cfg: Config, sealed: bool | None = None) -> list[Check]:
     checks: list[Check] = []
     add = checks.append

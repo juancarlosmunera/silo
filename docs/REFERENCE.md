@@ -79,6 +79,97 @@ call, and not a capability check further in.
 Run the probes on every machine you deploy to. They test your kernel, your Podman and your
 configuration, not the ones silo was developed on.
 
+## Evidence
+
+A probe result is true of one host, one kernel, one Podman and one configuration, on one day. silo
+keeps each result together with those conditions. It refuses to launch on a result that failed,
+and it says when the conditions have changed since the last measurement. That way a reviewer can
+tell whether a control worked for the sandbox and the period they are looking at, without asking you.
+
+**Claims.** The probes are grouped under claims that a probe can contradict. A claim whose probes
+were all skipped is reported as not tested, never as holding.
+
+| Claim | Stated as | Probes |
+|---|---|---|
+| network | The runtime cannot reach a network: no interface but loopback, no route, no resolver, and no socket family but AF_UNIX, also not through the compat syscall ABIs. | `net.*`, `abi.*` |
+| kernel | The runtime cannot use the kernel interfaces silo denies, passes only the syscall arguments an inference server uses, and cannot read kernel symbols, modules or boot parameters. | `sys.*`, `args.*`, `kernel.*` |
+| privilege | The runtime holds no privilege: an unprivileged UID, no capabilities, no_new_privs, a seccomp filter, a mandatory access control label and its own PID namespace. | `proc.uid`, `proc.capabilities`, `proc.no_new_privs`, `proc.seccomp`, `proc.lsm`, `proc.pid_namespace` |
+| filesystem | The runtime cannot write anywhere it could execute from, share a writable directory with the host, run code from memory, or open a device or a terminal. | `fs.*`, `dev.*` |
+| exec | Once the runtime has started, no other program can be started in the sandbox. | `proc.exec_locked`, checked against the host |
+| host | No host socket, credential, secret or inherited environment is visible in the sandbox. | `host.*`, `proc.environment` |
+| limits | Memory, process and file-descriptor limits are in force. | `proc.cgroup_limits` |
+
+Where a control could break the runtime, a positive test sits next to the negative ones: AF_UNIX
+`socketpair` must work, and `args.allowlisted` checks that the calls llama-server needs still succeed.
+
+**The exec claim is checked on the host.** The probe inside the sandbox reports that an `execve`
+was stopped. The supervisor that stops it runs outside the sandbox and records every refusal. If
+the probe reports a pass and the supervisor has no refusal on record, the result becomes a WARN.
+A report from inside the sandbox is not taken as proof.
+
+**Records.** Every `silo probe` writes a record to
+`~/.local/state/silo/evidence/<name>/probes/`, mode 0600. It holds the results, the claims, when the
+run started and finished, who ran it and on which machine, and the conditions:
+
+- silo's version, the kernel release, the architecture and the distribution
+- Podman's version, the OCI runtime and its version, rootless or not, SELinux or AppArmor state
+- the seccomp action, the SHA-256 of the base seccomp profile, the exec lock, the kernel the sandbox
+  runs on (host or gVisor, with the SHA-256 of `runsc`) and GPU passthrough
+- the image IDs of the runtime and probe images, the config file's SHA-256, the model manifest's
+  SHA-256 and the gateway posture
+
+The record also states its scope. The probes run in the probe image, inside a sandbox built with
+the runtime's flags. They do not run the runtime image or the model. They call the kernel
+interfaces silo denies, but they do not attack them. Baseline runs are recorded too, and never
+count as evidence about the sandbox. The newest 200 passing records and the newest 200 baseline
+runs are kept. A failed sandbox record is kept until you delete it.
+
+**When the conditions change.** A result only holds under the conditions it was measured under.
+Those are the host, Podman, the sandbox settings and the probe image. If any of them differ now, or
+cannot be read, the record no longer describes the sandbox. The runtime image, the model and the
+gateway settings are recorded, but they do not make a result stale, because the probes do not
+exercise them.
+
+| Probe evidence | `silo doctor` | `silo up` |
+|---|---|---|
+| current: the newest record for these conditions passed | ok | starts |
+| changed: no record for these conditions | warns, and lists what changed | warns, then starts |
+| none: no record at all | warns | warns, then starts |
+| failed: the newest record for these conditions has a FAIL | fails | refuses, with exit status 3 |
+
+`silo up --accept-probe-failures` starts anyway, and the launch record says so. So does a launch
+refused because the model files no longer match their manifest. The systemd unit does not restart
+on exit status 3, because a retry would only be refused again.
+
+**Launches and stops.** Each `silo up` gets a launch ID. The audit log records the launch: its
+outcome (healthy, failed or refused), the conditions, and which probe record covered them. Every
+gateway line and every exec refusal carries that ID. Exec refusals that a probe run provokes on
+purpose carry the probe run's ID, so they are never confused with the model's. `silo down` stops
+the sandbox, then checks that it is gone: no container, no connector, no exec supervisor and no
+runtime directory. It names anything that is left. Exit status 1 means something outlived the stop.
+It also says when something still listens on the gateway port, such as a separate `silo gateway`,
+or when a probe sandbox is running. The stop and what it found are recorded under the launch it
+ended.
+
+**`silo evidence`** puts it together for the configuration: the conditions now, the newest probe
+record and whether it still covers them, each claim, the model manifest, and the audit log per
+launch. For each launch it shows the requests, rejections, findings, withheld completions, tool
+calls, exec refusals, and whether the stop was verified. It ends with a conclusion that goes no
+further than the evidence, and a list of what the evidence does not establish. `--json` is the same
+report, with the SHA-256 of each file it cites. A hash shows whether a file changed after the
+report. It does not show that what the file says is true or complete. The exit status is 0 only
+when the probe evidence is current.
+
+What else counts as evidence, and of what:
+
+| Evidence | What it shows |
+|---|---|
+| `silo probe` on your host, and its record | The sandbox, as built on that host, under the recorded conditions |
+| The `sandbox` CI workflow | The same probes on GitHub's Ubuntu runners, for every change. Not your host, and no SELinux |
+| Unit tests | The implementation of each check, without Podman |
+| The audit log | What the gateway and the exec supervisor did, per launch, as far back as the 32 MiB cap keeps |
+| This document and THREAT_MODEL.md | The design. A description of a control is not evidence that it works |
+
 ## Requirements
 
 - Linux on x86_64 with cgroup v2.
@@ -106,10 +197,12 @@ there. The `silo` command and `bin/silo` do not look in the current directory.
 | `silo images` | Shows the local images and how to pin them, without touching the network. |
 | `silo intake [--allow-unknown]` | Vets the model directory, prints any chat template, and writes its manifest. |
 | `silo verify [--full]` | Compares the model directory with its manifest. `--full` rehashes every file. |
-| `silo probe [--baseline] [-q] [--json]` | Runs the escape probes in a silo sandbox, or in a stock container for comparison. |
-| `silo up [--detach] [--full-verify]` | Starts the sandbox and the gateway. `--detach` starts only the sandbox. |
+| `silo probe [--baseline] [-q] [--json]` | Runs the escape probes in a silo sandbox, or in a stock container for comparison, and keeps the result as a [record](#evidence). |
+| `silo up [--detach] [--full-verify] [--accept-probe-failures]` | Starts the sandbox and the gateway. `--detach` starts only the sandbox. Refuses to start when the newest probe record for these conditions failed. |
 | `silo gateway` | Serves the gateway for a sandbox started with `up --detach`. |
-| `silo status`, `silo logs [-f]`, `silo down` | Shows state, prints runtime logs with control characters escaped, stops and cleans up. |
+| `silo status`, `silo logs [-f]` | Shows state, prints runtime logs with control characters escaped. |
+| `silo down` | Stops and cleans up, then checks that nothing of the sandbox is left running. |
+| `silo evidence [--json]` | Shows what was tested, under which conditions, whether that still holds, and what the audit log shows per launch. |
 | `silo audit [--all] [--content]` | Prints alerts, exec refusals, rejected requests and responses that had fields removed. Prompts and completions stay hidden unless `--content`. `--all` shows every record, still without that text. |
 | `silo seccomp [--out FILE]` | Shows what silo removes from the stock seccomp profile, or writes the hardened profile. |
 | `silo nft [--sealed]` | Prints a host firewall rule that drops all traffic from the sandbox user. `--sealed` prints one that stops the whole machine from sending anything but SSH replies. See [host/](../host/README.md). |
@@ -199,7 +292,8 @@ with a deny-all content security policy. llama-server is started with its own we
   holds streams until they finish clean so that a blocked one is never partly delivered.
 - **Limits.** Size caps both ways, one total deadline per request, bounded concurrency.
 - **Audit log.** One JSON line per request in `~/.local/state/silo/audit/`, mode 0600: hashes of
-  what was sent and delivered, findings, tool-call names. Prompts and completions are recorded only
+  what was sent and delivered, findings, tool-call names, and the launch the request was served by.
+  Launches and stops are recorded too ([Evidence](#evidence)). Prompts and completions are recorded only
   with `log_content = true`. The file is capped at 32 MiB; once it passes that, the newest lines are
   kept and a line records that older ones were dropped. `silo audit` prints the alerts. Exec
   refusals from the sandbox are in the same file. Both writers lock the file.
@@ -260,7 +354,8 @@ src/silo/connector.py   reaches the runtime's socket inside the sandbox's networ
 src/silo/execlock.py    the supervisor that refuses every execve after the runtime's own
 src/silo/scanner.py     output tripwire rules
 src/silo/intake.py      model-directory vetting and manifest
-src/silo/runtime.py     lifecycle: launch, connector, probes
+src/silo/runtime.py     lifecycle: launch, connector, probes, the conditions a launch or probe run holds under
+src/silo/evidence.py    claims, probe records, when they go stale, launch records, the evidence report
 src/silo/probes/        the escape-probe suite that runs inside the sandbox
 src/silo/doctor.py      host and configuration checks
 src/silo/hostrules.py   host firewall rule generation
