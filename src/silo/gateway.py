@@ -44,7 +44,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from silo import connector, execlock, hostrules, scanner, toolpolicy
+from silo import connector, evidence, execlock, hostrules, scanner, toolpolicy
 from silo.config import Config, ConfigError
 
 ROUTES: dict[str, set[str]] = {
@@ -472,6 +472,9 @@ def _make_handler(gw: Gateway):
                 "method": method,
                 "path": path[:200],
             }
+            launch = evidence.read_launch_id(gw.cfg.socket_dir)  # read each time: the sandbox can be restarted
+            if launch:
+                entry["launch"] = launch
             held = False
             try:
                 admitted = self._admit(method, path, entry)

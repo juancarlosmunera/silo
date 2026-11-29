@@ -6,8 +6,10 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from silo import execlock
@@ -228,6 +230,20 @@ class KernelTests(unittest.TestCase):
         recorded = [line for line in lines if line.startswith("execlock: execve #")]
         self.assertEqual(len(recorded), execlock.REPORT_FIRST + 2)  # the first hundred, then #10000 and #20000
         self.assertIn("20000 refused so far", recorded[-1])
+
+    def test_refusals_carry_the_launch_or_probe_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "audit.jsonl"
+            fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                with mock.patch("sys.stderr"):
+                    execlock._reporter(fd, "x", "probe-20261129T100000Z-00000001")(12, 59, 2, "refused (EPERM)")
+                    execlock._reporter(fd, "x")(12, 59, 2, "refused (EPERM)")
+            finally:
+                os.close(fd)
+            tagged, untagged = [json.loads(line) for line in path.read_text().splitlines()]
+        self.assertEqual(tagged["launch"], "probe-20261129T100000Z-00000001")
+        self.assertNotIn("launch", untagged)
 
     def test_exec_by_anything_but_the_first_process_is_refused_from_the_start(self):
         code, out, err, refusals, _decider = self.run_child(kill=False, init_pid_offset=1)

@@ -24,6 +24,10 @@ KillMode=mixed
 TimeoutStopSec=45
 Restart=on-failure
 RestartSec=15
+# Exit status 3: silo refused to launch because the newest probe record for this host has a failed
+# probe, or the model files do not match their manifest. A restart would only be refused again (and
+# fill the audit log with refusals), so it waits for someone to fix the cause.
+RestartPreventExitStatus=3
 
 # The gateway is part of the trusted computing base: it parses JSON from the client and from the
 # runtime, as this user. These settings confine that process. They also apply to the podman child,

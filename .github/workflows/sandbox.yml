@@ -121,6 +121,23 @@ jobs:
           sudo cat "/proc/$(podman container inspect --format '{{.State.Pid}}' silo-ci-kill)/attr/current"
           sudo cat "/proc/$(podman container inspect --format '{{.State.Pid}}' silo-ci-kill)/attr/current" | grep -q silo-runtime
 
+      - name: Evidence, and a checked stop
+        run: |
+          cfg="$RUNNER_TEMP/silo-kill.toml"
+          bin/silo --config "$cfg" evidence  # exit 0 only when a probe record covers these conditions
+          bin/silo --config "$cfg" down      # exit 1 when any part of the sandbox outlives the stop
+          bin/silo --config "$cfg" evidence --json > "$RUNNER_TEMP/evidence.json"
+          python3 - "$RUNNER_TEMP/evidence.json" <<'PY'
+          import json, sys
+          report = json.load(open(sys.argv[1]))
+          (launch,) = [row for row in report["audit_log"]["launches"] if row["outcome"] == "healthy"]
+          assert launch["probe_coverage"] == "current", launch
+          assert launch["stopped"] == "verified", launch
+          assert launch["requests"] >= 2, launch
+          assert report["probe_coverage"]["state"] == "current", report["probe_coverage"]
+          print("launch", launch["launch"], "covered by", launch["probe_record"], "and stopped cleanly")
+          PY
+
       # Everything the profile refused and logged during this job. The probes provoke a few refusals on
       # purpose (a file under /proc, a look at the POSIX message queues); explicit deny rules, such as
       # the canary's, are not logged. A refusal by anything but the probes means the profile is in the
@@ -268,6 +285,23 @@ jobs:
           vms=$(printf '%s\n' "$fds" | grep -c 'anon_inode:kvm-vm' || true)
           echo "KVM virtual machines held by the sentry: $vms"
           if [ "$PLATFORM" = kvm ]; then test "$vms" -ge 1; else test "$vms" = 0; fi
+
+      - name: Evidence, and a checked stop
+        run: |
+          cfg="$RUNNER_TEMP/gvisor-kill.toml"
+          bin/silo --config "$cfg" evidence  # exit 0 only when a probe record covers these conditions
+          bin/silo --config "$cfg" down      # exit 1 when any part of the sandbox outlives the stop
+          bin/silo --config "$cfg" evidence --json > "$RUNNER_TEMP/evidence.json"
+          python3 - "$RUNNER_TEMP/evidence.json" <<'PY'
+          import json, sys
+          report = json.load(open(sys.argv[1]))
+          (launch,) = [row for row in report["audit_log"]["launches"] if row["outcome"] == "healthy"]
+          assert launch["probe_coverage"] == "current", launch
+          assert launch["stopped"] == "verified", launch
+          assert launch["requests"] >= 2, launch
+          assert report["probe_coverage"]["state"] == "current", report["probe_coverage"]
+          print("launch", launch["launch"], "covered by", launch["probe_record"], "and stopped cleanly")
+          PY
 
       - name: Logs on failure
         if: failure()

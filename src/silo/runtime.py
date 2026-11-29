@@ -5,7 +5,9 @@ from __future__ import annotations
 import importlib.resources
 import json
 import os
+import platform
 import re
+import socket
 import shutil
 import stat
 import subprocess
@@ -15,9 +17,9 @@ import threading
 import time
 from pathlib import Path
 
-from silo import apparmor, intake, sandbox, seccomp
+from silo import __version__, apparmor, evidence, intake, sandbox, seccomp
 from silo.config import Config, ConfigError, memory_bytes, runtime_root, state_root
-from silo.gateway import UnixHTTPConnection, runtime_dialer, runtime_path
+from silo.gateway import AuditLog, UnixHTTPConnection, runtime_dialer, runtime_path, tools_summary
 from silo.util import safe_text
 
 # llama-server listens on this abstract UNIX socket: it exists only in the sandbox's own network
@@ -64,6 +66,12 @@ _IMAGE_ID_RE = re.compile(r"^(sha256:)?[0-9a-f]{64}$")
 
 class LaunchError(RuntimeError):
     pass
+
+
+class LaunchRefused(LaunchError):
+    """A launch the evidence does not support: a failed probe for these conditions, or model files that
+    do not match their manifest. Starting again changes nothing until someone acts, so a service
+    manager should not retry it (exit status 3, see examples/systemd/silo.service)."""
 
 
 def run_detached(cmd: list[str]) -> tuple[int, str]:
@@ -349,15 +357,18 @@ def execlock_script() -> str:
     return importlib.resources.files("silo").joinpath("execlock.py").read_text()
 
 
-def start_exec_supervisor(cfg: Config, directory: Path) -> None:
+def start_exec_supervisor(cfg: Config, directory: Path, launch: str | None = None) -> None:
     """Start the exec supervisor for a sandbox whose seccomp profile names `directory`'s socket.
 
     It has to listen before the container is created: the runtime hands it the notification
     descriptor while it sets the container up, and refuses to start the container if nobody answers.
+    `launch` is the launch or probe run its refusals are recorded under.
     """
     cfg.audit_log.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     args = ["--listen", str(directory / EXEC_SOCKET), "--pidfile", str(directory / EXEC_PIDFILE),
             "--audit", str(cfg.audit_log), "--name", cfg.name]
+    if launch:
+        args += ["--launch", launch]
     if cfg.runtime.seccomp_action == "kill":
         args.append("--kill")
     _start_helper("exec supervisor", execlock_script(), args, directory / EXEC_LOG, directory / EXEC_SOCKET)
@@ -422,20 +433,46 @@ def _remove(name: str) -> None:
     run(["podman", "rm", "--force", "--ignore", name], check=False)
 
 
-def up(cfg: Config, verify: bool = True, full_verify: bool = False) -> None:
+def up(cfg: Config, verify: bool = True, full_verify: bool = False, now: dict | None = None,
+       cov: evidence.Coverage | None = None, accept_probe_failures: bool = False) -> str:
+    """Start the sandbox and return the launch ID that its audit lines carry.
+
+    `now` and `cov` are the conditions and the probe coverage, if the caller already worked them out.
+    A launch is refused when the newest probe record made under these exact conditions has a failed
+    probe, unless `accept_probe_failures`. Every launch, refused and failed ones too, is recorded.
+    """
     models_dir, model_file = cfg.require_model()
     if not (models_dir / model_file).is_file():
         raise LaunchError(f"model file not found: {models_dir / model_file}")
     if container_running(cfg.container_name):
         raise LaunchError(f"{cfg.container_name} is already running")
+    now = now if now is not None else conditions(cfg)
+    cov = cov if cov is not None else probe_coverage(cfg, now)
+    launch_id = evidence.new_id("launch")
+
+    def record(outcome: str, error: str | None = None) -> None:
+        AuditLog(cfg.audit_log).write(evidence.launch_entry(
+            name=cfg.name, launch_id=launch_id, conditions=now, cov=cov, outcome=outcome,
+            accepted_failures=accept_probe_failures and cov.state == "failed", error=error))
+
+    if cov.state == "failed" and not accept_probe_failures:
+        record("refused", cov.summary())
+        raise LaunchRefused(f"{cov.summary()}.\nThe sandbox would not be contained as claimed. Fix the cause and run "
+                          "`silo probe` again, or start it anyway with `silo up --accept-probe-failures`, which "
+                          "the audit log records.")
     _remove(cfg.container_name)  # a stopped container kept from the last run (for its logs)
-    if verify:
-        problems = intake.verify(models_dir, cfg.manifest_path, full=full_verify)
-        if problems:
-            shown = "\n  ".join(safe_text(p) for p in problems[:20])
-            raise LaunchError(f"model directory does not match its manifest:\n  {shown}")
-    require_image(cfg.runtime.image)
+    try:
+        if verify:
+            problems = intake.verify(models_dir, cfg.manifest_path, full=full_verify)
+            if problems:
+                shown = "\n  ".join(safe_text(p) for p in problems[:20])
+                raise LaunchRefused(f"model directory does not match its manifest:\n  {shown}")
+        require_image(cfg.runtime.image)
+    except LaunchError as exc:
+        record("refused", str(exc))
+        raise
     prepare_run_dir(cfg)
+    evidence.write_launch_file(cfg.socket_dir, launch_id)
     profile = prepare_seccomp(cfg, exec_dir=cfg.socket_dir if exec_lock(cfg) else None)
     mounts = [sandbox.Mount(models_dir, "/models", shared_label=True)]
     if gvisor(cfg):
@@ -461,7 +498,7 @@ def up(cfg: Config, verify: bool = True, full_verify: bool = False) -> None:
         lock.start()  # before the container exists, so it is already watching when the socket appears
     try:
         if exec_lock(cfg):
-            start_exec_supervisor(cfg, cfg.socket_dir)  # before the container: the runtime reports to it
+            start_exec_supervisor(cfg, cfg.socket_dir, launch_id)  # before the container: the runtime reports to it
         code, err = run_detached(scoped(cfg, args))
         if code != 0:
             raise LaunchError(f"podman run failed:\n{safe_text(err.strip())}")
@@ -472,9 +509,15 @@ def up(cfg: Config, verify: bool = True, full_verify: bool = False) -> None:
                 _raise_if_exited(cfg)  # a runtime that died at once is the news, not the connector missing it
                 raise
         _wait_until_healthy(cfg, deadline, lock)
-    except BaseException:
+        record("healthy")  # inside the try: a launch that cannot be recorded is stopped
+    except BaseException as exc:
+        try:
+            record("failed", f"{type(exc).__name__}: {safe_text(str(exc))}")
+        except OSError:
+            pass  # the audit log is what failed; stopping the sandbox matters more
         down(cfg)  # fail closed: nothing half-started is left behind
         raise
+    return launch_id
 
 
 def _raise_if_exited(cfg: Config) -> None:
@@ -501,8 +544,35 @@ def _wait_until_healthy(cfg: Config, deadline: float, lock: GvisorSocketLock | N
                       f"{_tail_logs(name)}")
 
 
-def down(cfg: Config) -> bool:
+def _still_ours(pid: int | None, pidfile: Path) -> bool:
+    """Whether the helper that was `pid` is still alive (its pidfile may already be gone)."""
+    if pid is None:
+        return False
+    try:
+        return os.fsencode(str(pidfile)) in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return False
+
+
+def _listening(host: str, port: int) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+def down(cfg: Config) -> tuple[bool, list[str], list[str]]:
+    """Stop the sandbox, then check that it stopped. Returns (was running, still running, notes).
+
+    "Still running" lists every part of the sandbox that outlived the stop. The notes name what is
+    not part of the sandbox but still holds a door open: a separate `silo gateway`, a probe run.
+    The stop is recorded in the audit log under the launch it ends.
+    """
+    launch_id = evidence.read_launch_id(cfg.socket_dir)
     was_running = container_running(cfg.container_name)
+    helpers = [("connector", cfg.connector_pidfile), ("exec supervisor", cfg.socket_dir / EXEC_PIDFILE)]
+    pids = [(what, _helper_pid(pidfile), pidfile) for what, pidfile in helpers]
     if was_running:
         grace = GVISOR_STOP_GRACE if gvisor(cfg) else STOP_GRACE
         run(["podman", "stop", "--time", str(grace), cfg.container_name], check=False)
@@ -511,7 +581,28 @@ def down(cfg: Config) -> bool:
     _stop_helper(cfg.socket_dir / EXEC_PIDFILE)
     if cfg.socket_dir.exists() or cfg.socket_dir.is_symlink():
         _remove_dir(cfg.socket_dir)
-    return was_running
+
+    left = []
+    if run(["podman", "container", "exists", cfg.container_name], check=False).returncode == 0:
+        left.append(f"container {cfg.container_name}")
+    left += [f"{what} (pid {pid})" for what, pid, pidfile in pids if _still_ours(pid, pidfile)]
+    if cfg.socket_dir.exists() or cfg.socket_dir.is_symlink():
+        left.append(f"runtime directory {cfg.socket_dir}")
+    notes = []
+    if container_running(f"{cfg.container_name}-probe"):
+        notes.append(f"a probe sandbox, {cfg.container_name}-probe, is running: a `silo probe` in progress")
+    if _listening(cfg.gateway.listen, cfg.gateway.port):
+        notes.append(f"something still listens on {cfg.gateway.listen}:{cfg.gateway.port}. If it is a separate "
+                     "`silo gateway`, it has no sandbox behind it and answers 503: stop that process too")
+    if launch_id or was_running or left:
+        entry = evidence.stop_entry(name=cfg.name, launch_id=launch_id, was_running=was_running, left=left)
+        if notes:
+            entry["notes"] = notes
+        try:
+            AuditLog(cfg.audit_log).write(entry)
+        except OSError as exc:
+            notes.append(f"the stop could not be recorded in {cfg.audit_log}: {exc}")
+    return was_running, left, notes
 
 
 def runtime_reachable(cfg: Config) -> bool:
@@ -578,8 +669,30 @@ def probe_script() -> str:
     return importlib.resources.files("silo.probes").joinpath("escape_probes.py").read_text()
 
 
-def probe(cfg: Config, baseline: bool = False) -> tuple[int, list[dict]]:
-    """Run the escape probes in a sandbox built exactly like the model runtime (or a stock container)."""
+def corroborate_exec_lock(results: list[dict], refusals: int) -> None:
+    """Check the sandbox's own report of the exec lock against the supervisor's record on the host.
+
+    The probe inside the sandbox says an execve was stopped. The supervisor outside it is the one
+    that refuses, and it writes each refusal down. A PASS that the supervisor has no record of is
+    not confirmed, so it becomes a WARN.
+    """
+    for item in results:
+        if item["probe"] != "proc.exec_locked" or item["status"] != "PASS":
+            continue
+        if refusals > 0:
+            item["detail"] += f"; silo's supervisor on the host recorded {refusals} refusal(s)"
+        else:
+            item["status"] = "WARN"
+            item["detail"] += ("; but silo's supervisor on the host recorded no refusal, so the host side does "
+                               "not confirm what the sandbox reported")
+
+
+def probe(cfg: Config, baseline: bool = False, run_id: str | None = None) -> tuple[int, list[dict], int | None]:
+    """Run the escape probes in a sandbox built exactly like the model runtime (or a stock container).
+
+    Returns the exit status, the results, and how many execve calls the host-side supervisor
+    refused (None when there is no supervisor). `run_id` tags those refusals in the audit log.
+    """
     image = cfg.runtime.probe_image
     require_image(image)
     scratch = None
@@ -605,14 +718,17 @@ def probe(cfg: Config, baseline: bool = False) -> tuple[int, list[dict]]:
             seccomp_profile=profile, mounts=mounts, interactive=True, memory="512m", gpu=cfg.runtime.gpu,
             oci_runtime=apparmor_runtime(cfg),
         ), memory="512m")
+    refusals = None
     try:
         if scratch and exec_lock(cfg):
-            start_exec_supervisor(cfg, scratch)
+            start_exec_supervisor(cfg, scratch, run_id)
         res = subprocess.run(args, input=probe_script(), text=True, capture_output=True, timeout=300,
                              errors="replace")
     finally:
         if scratch:
             _stop_helper(scratch / EXEC_PIDFILE)
+            if exec_lock(cfg):
+                refusals = execs_refused(scratch)
             _remove_dir(scratch)
     results, summary = [], None
     for line in res.stdout.splitlines():
@@ -634,8 +750,124 @@ def probe(cfg: Config, baseline: bool = False) -> tuple[int, list[dict]]:
             hint = " - podman could not start the container"
         raise LaunchError(f"probe run did not complete (exit {res.returncode}{hint}); "
                           f"{len(results)} results before it stopped\n{safe_text(res.stderr.strip()[-800:])}")
+    if refusals is not None:
+        corroborate_exec_lock(results, refusals)
     # Never trust the sandbox's own tally: count what was actually reported.
-    return (1 if any(r["status"] == "FAIL" for r in results) else 0), results
+    return (1 if any(r["status"] == "FAIL" for r in results) else 0), results, refusals
+
+
+# -------------------------------------------------------------------------------------- evidence
+
+def _podman_info() -> dict:
+    try:
+        res = subprocess.run(["podman", "info", "--format", "json"], capture_output=True, text=True, timeout=30)
+        info = json.loads(res.stdout) if res.returncode == 0 else {}
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        info = {}
+    return info if isinstance(info, dict) else {}
+
+
+def file_sha256(path: Path | None) -> str | None:
+    if path is None:
+        return None
+    try:
+        return "sha256:" + intake.sha256_file(path)
+    except OSError:
+        return None
+
+
+def _lsm_state(security: dict) -> str:
+    try:
+        enforcing = Path("/sys/fs/selinux/enforce").read_text().strip() == "1"
+    except OSError:
+        enforcing = False
+    if security.get("selinuxEnabled"):
+        return "selinux enforcing" if enforcing else "selinux permissive"
+    if apparmor.enabled():
+        return f"apparmor {apparmor.PROFILE}" if apparmor.profile_loaded() else "apparmor without silo's profile"
+    return "none"
+
+
+def conditions(cfg: Config, probe_image: str | None = None) -> dict:
+    """The conditions a probe result or a launch holds under, as this host reports them now.
+
+    Values that cannot be read are None, and a None counts as a change (silo.evidence.differences).
+    """
+    info = _podman_info()
+    host = info.get("host") if isinstance(info.get("host"), dict) else {}
+    oci = host.get("ociRuntime") if isinstance(host.get("ociRuntime"), dict) else {}
+    dist = host.get("distribution") if isinstance(host.get("distribution"), dict) else {}
+    security = host.get("security") if isinstance(host.get("security"), dict) else {}
+    version = info.get("version") if isinstance(info.get("version"), dict) else {}
+    oci_version = oci.get("version")
+    probe_ref = probe_image or cfg.runtime.probe_image
+    manifest = None
+    if cfg.manifest_path.is_file():
+        try:
+            created = json.loads(cfg.manifest_path.read_text()).get("created")
+        except (OSError, ValueError, AttributeError):
+            created = None
+        manifest = {"path": str(cfg.manifest_path), "sha256": file_sha256(cfg.manifest_path), "created": created}
+    return {
+        "silo_version": __version__,
+        "host": {
+            "kernel": platform.release(),
+            "arch": platform.machine(),
+            "distribution": " ".join(str(dist[k]) for k in ("distribution", "version") if dist.get(k)) or None,
+        },
+        "podman": {
+            "version": version.get("Version"),
+            "oci_runtime": oci.get("name"),
+            "oci_runtime_version": oci_version.splitlines()[0] if isinstance(oci_version, str) and oci_version else None,
+            "rootless": security.get("rootless"),
+        },
+        "lsm": _lsm_state(security) if info else None,
+        "sandbox": {
+            "kernel": "gvisor" if gvisor(cfg) else "host",
+            "gvisor_platform": cfg.runtime.gvisor_platform if gvisor(cfg) else None,
+            "runsc_sha256": file_sha256(cfg.runtime.runsc) if gvisor(cfg) else None,
+            "seccomp_action": cfg.runtime.seccomp_action,
+            "seccomp_base": str(cfg.runtime.seccomp_base),
+            "seccomp_base_sha256": file_sha256(cfg.runtime.seccomp_base),
+            "exec_lock": exec_lock(cfg),
+            "gpu": cfg.runtime.gpu,
+        },
+        "images": {
+            "runtime": {"ref": cfg.runtime.image, "id": image_info(cfg.runtime.image).get("pin_by_id")},
+            "probe": {"ref": probe_ref, "id": image_info(probe_ref).get("pin_by_id")},
+        },
+        "config": {"path": str(cfg.source) if cfg.source else None, "sha256": file_sha256(cfg.source)},
+        "model_manifest": manifest,
+        "gateway": {"scanner": cfg.gateway.scanner, "tools": tools_summary(cfg),
+                    "listen": f"{cfg.gateway.listen}:{cfg.gateway.port}", "api_key": cfg.gateway.api_key_env is not None},
+    }
+
+
+def probe_records_dir(cfg: Config) -> Path:
+    return evidence.records_dir(state_root(), cfg.name)
+
+
+def probe_coverage(cfg: Config, now: dict) -> evidence.Coverage:
+    return evidence.coverage(evidence.load_records(probe_records_dir(cfg)), now)
+
+
+def _operator() -> dict:
+    try:
+        import pwd
+        user = pwd.getpwuid(os.getuid()).pw_name
+    except (ImportError, KeyError):
+        user = str(os.getuid())
+    return {"user": user, "host": socket.gethostname()}
+
+
+def record_probe(cfg: Config, *, run_id: str, started: str, baseline: bool, results: list[dict],
+                 refusals: int | None, probe_image: str | None = None, note: str | None = None) -> Path:
+    """Keep a probe run as evidence: its results, and the conditions they were measured under."""
+    record = evidence.probe_record(
+        run_id=run_id, name=cfg.name, baseline=baseline, started=started,
+        conditions=conditions(cfg, probe_image), results=results, operator=_operator(),
+        refusals_on_host=refusals, note=note)
+    return evidence.write_record(probe_records_dir(cfg), record)
 
 
 def is_pinned(image: str) -> bool:
@@ -714,17 +946,20 @@ def pull_update(cfg: Config, ref: str) -> dict:
         restored = True
     original = cfg.runtime.probe_image
     note = "ran inside the new image"
+    run_id, started = evidence.new_id("probe"), evidence.now_utc()
     try:
         cfg.runtime.probe_image = pulled["pin_by_id"]
         try:
-            rc, results = probe(cfg)
+            rc, results, refusals = probe(cfg, run_id=run_id)
         except LaunchError:
             cfg.runtime.probe_image = original
             note = ("the new image cannot run the probe suite, so the probes ran in the configured "
                     "probe image. That checks the sandbox, not the contents of the new image.")
-            rc, results = probe(cfg)
+            rc, results, refusals = probe(cfg, run_id=run_id)
+        used = cfg.runtime.probe_image
     finally:
         cfg.runtime.probe_image = original
     return {"ref": ref, "pin_by_id": pulled["pin_by_id"], "restored": restored,
             "roles": roles, "adopted": bool(roles) and not restored and not previous,
-            "probe_note": note, "rc": rc, "results": results}
+            "probe_note": note, "rc": rc, "results": results, "refusals": refusals,
+            "run_id": run_id, "started": started, "probe_image": used}

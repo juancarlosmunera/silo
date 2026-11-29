@@ -240,7 +240,7 @@ def append_audit_fd(fd: int, line: bytes, limit: int = AUDIT_MAX_BYTES) -> None:
         fcntl.flock(fd, fcntl.LOCK_UN)
 
 
-def _reporter(audit_fd: int | None, name: str):
+def _reporter(audit_fd: int | None, name: str, launch: str | None = None):
     def report(pid: int, syscall: int, count: int, outcome: str) -> None:
         # count includes the one allowed execve, so refusals are count - 1
         refused = count - 1
@@ -253,6 +253,8 @@ def _reporter(audit_fd: int | None, name: str):
             return
         entry = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "silo": name, "event": "exec_refused",
                  "pid": pid, "syscall": syscall, "refused": refused, "outcome": outcome}
+        if launch:  # which sandbox refused: a model launch, or a probe run that provokes refusals on purpose
+            entry["launch"] = launch
         try:
             append_audit_fd(audit_fd, (json.dumps(entry, separators=(",", ":")) + "\n").encode())
         except OSError:
@@ -260,7 +262,8 @@ def _reporter(audit_fd: int | None, name: str):
     return report
 
 
-def serve(listen: str, pidfile: str, kill: bool, audit: str | None, name: str, uid: int) -> int:
+def serve(listen: str, pidfile: str, kill: bool, audit: str | None, name: str, uid: int,
+          launch: str | None = None) -> int:
     os.umask(0o177)
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     listener.bind(listen)
@@ -294,7 +297,7 @@ def serve(listen: str, pidfile: str, kill: bool, audit: str | None, name: str, u
     _drop_privileges(uid, keep_kill=kill)
     print(f"execlock: supervising, container pid {init_pid}, uid {os.getuid()}, "
           f"{'kill mode (CAP_KILL only)' if kill else 'errno mode (no capabilities)'}", file=sys.stderr, flush=True)
-    supervise(fds[0], Decider(init_pid), kill, _reporter(audit_fd, name))
+    supervise(fds[0], Decider(init_pid), kill, _reporter(audit_fd, name, launch))
     return 0
 
 
@@ -306,8 +309,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--audit")
     ap.add_argument("--name", default="")
     ap.add_argument("--uid", type=int, default=SUPERVISOR_UID)
+    ap.add_argument("--launch", default=None)
     args = ap.parse_args(argv)
-    return serve(args.listen, args.pidfile, args.kill, args.audit, args.name, args.uid)
+    return serve(args.listen, args.pidfile, args.kill, args.audit, args.name, args.uid, args.launch)
 
 
 if __name__ == "__main__":

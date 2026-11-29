@@ -445,9 +445,9 @@ class PullUpdateTests(unittest.TestCase):
         old, new = "aa" * 32, "bb" * 32
         seen = []
 
-        def probe(cfg, baseline=False):
+        def probe(cfg, baseline=False, run_id=None):
             seen.append(cfg.runtime.probe_image)
-            return 0, [{"probe": "network", "status": "PASS", "detail": "blocked"}]
+            return 0, [{"probe": "network", "status": "PASS", "detail": "blocked"}], None
 
         infos = (
             {"present": True, "id": old, "pin_by_id": f"sha256:{old}"},
@@ -469,8 +469,8 @@ class PullUpdateTests(unittest.TestCase):
         ref = "docker.io/library/alpine:3.20"
         new = "cc" * 32
 
-        def probe(cfg, baseline=False):
-            return 0, [{"probe": "network", "status": "PASS", "detail": "blocked"}]
+        def probe(cfg, baseline=False, run_id=None):
+            return 0, [{"probe": "network", "status": "PASS", "detail": "blocked"}], None
 
         infos = ({"present": True, "id": new, "pin_by_id": f"sha256:{new}"},)
         cfg, original, result, info, run, _probed = self.pull(ref, infos, probe)
@@ -485,8 +485,8 @@ class PullUpdateTests(unittest.TestCase):
     def test_a_configured_tag_that_was_not_local_is_adopted(self):
         new = "dd" * 32
 
-        def probe(cfg, baseline=False):
-            return 1, [{"probe": "network", "status": "FAIL", "detail": "open"}]
+        def probe(cfg, baseline=False, run_id=None):
+            return 1, [{"probe": "network", "status": "FAIL", "detail": "open"}], None
 
         infos = (
             {"present": False, "pinned": False},
@@ -503,11 +503,11 @@ class PullUpdateTests(unittest.TestCase):
         old, new = "ee" * 32, "ff" * 32
         seen = []
 
-        def probe(cfg, baseline=False):
+        def probe(cfg, baseline=False, run_id=None):
             seen.append(cfg.runtime.probe_image)
             if cfg.runtime.probe_image.startswith("sha256:"):
                 raise runtime.LaunchError("the image has no python3")
-            return 0, [{"probe": "network", "status": "PASS", "detail": "blocked"}]
+            return 0, [{"probe": "network", "status": "PASS", "detail": "blocked"}], None
 
         infos = (
             {"present": True, "id": old, "pin_by_id": f"sha256:{old}"},
@@ -548,7 +548,7 @@ class PullUpdateTests(unittest.TestCase):
         original = cfg.runtime.probe_image
         infos = ({"present": True, "id": new, "pin_by_id": f"sha256:{new}"},)
 
-        def probe(c, baseline=False):
+        def probe(c, baseline=False, run_id=None):
             raise RuntimeError("probe crashed")
 
         with mock.patch.object(runtime, "image_info", side_effect=infos), \
