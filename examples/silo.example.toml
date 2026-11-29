@@ -1,6 +1,7 @@
 # silo configuration. Copy to ~/.config/silo/silo.toml, or pass it with --config or $SILO_CONFIG.
 # silo never reads a config file from the current directory.
 # Unknown keys and wrong types are errors. Everything except [model] has a default.
+# examples/silo.strict.toml is this file with the stricter posture `silo doctor` asks for.
 
 [silo]
 # Names the container (silo-<name>), the runtime directory, the manifest and the audit log.
@@ -73,7 +74,8 @@ timeout = 600.0
 max_concurrency = 4
 # Browser-based clients: the exact origins (scheme://host[:port], as the browser sends them) allowed to
 # call the gateway. Requests from any other page are refused. Any script on a listed page can use the
-# model, so set api_key_env as well.
+# model, so set api_key_env as well. The token stays in a vault; this setting only names the variable.
 # allowed_origins = ["http://localhost:3000"]
-# Required for a non-loopback listen address: name of an environment variable holding a bearer token.
+# Required for a non-loopback listen address. Name of the variable the vault fills for the process
+# that starts silo. The token is not written here.
 # api_key_env = "SILO_API_KEY"

@@ -397,5 +397,167 @@ class EarlyExitTests(unittest.TestCase):
             runtime._raise_if_exited(cfg)  # still running: nothing to report
 
 
+def _completed(cmd, returncode=0):
+    return subprocess.CompletedProcess(cmd, returncode, stdout="", stderr="")
+
+
+class ImagePinTests(unittest.TestCase):
+    def test_image_id_is_pinned_with_a_single_sha256_prefix(self):
+        bare = "ab" * 32
+
+        def run(cmd, check=False):
+            image_id = bare if "bare" in cmd[-1] else f"sha256:{bare}"
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{image_id}\t[]\n", stderr="")
+
+        with mock.patch.object(runtime, "run", side_effect=run):
+            self.assertEqual(runtime.image_info("localhost/bare:1")["pin_by_id"], f"sha256:{bare}")
+            self.assertEqual(runtime.image_info("localhost/prefixed:1")["pin_by_id"], f"sha256:{bare}")
+            missing = subprocess.CompletedProcess(["podman"], 1, stdout="", stderr="no such image")
+            runtime.run.side_effect = None
+            runtime.run.return_value = missing
+            self.assertFalse(runtime.image_info("localhost/missing:1")["present"])
+
+
+class PullUpdateTests(unittest.TestCase):
+    REF = "ghcr.io/ggml-org/llama.cpp:server"
+
+    def pull(self, ref, infos, probe):
+        cfg = Config(name="t")
+        original = cfg.runtime.probe_image
+        with mock.patch.object(runtime, "image_info", side_effect=infos) as info, \
+                mock.patch.object(runtime.subprocess, "run", side_effect=lambda *a, **k: _completed(a[0])) as run, \
+                mock.patch.object(runtime, "probe", side_effect=probe) as probed:
+            result = runtime.pull_update(cfg, ref)
+        return cfg, original, result, info, run, probed
+
+    def test_a_pinned_reference_is_refused_before_any_pull(self):
+        pinned = "sha256:" + "ab" * 32
+        with mock.patch.object(runtime.subprocess, "run", side_effect=AssertionError("pulled")):
+            for ref in (pinned, "ab" * 32, f"ghcr.io/ggml-org/llama.cpp@{pinned}"):
+                with self.subTest(ref=ref), self.assertRaises(ConfigError):
+                    runtime.pull_update(Config(), ref)
+        with mock.patch.object(runtime.subprocess, "run", side_effect=AssertionError("pulled")):
+            for ref in ("Not-a-tag", "has space", "foo@bar", ""):
+                with self.subTest(ref=ref), self.assertRaises(ConfigError):
+                    runtime.pull_update(Config(), ref)
+
+    def test_a_configured_tag_is_pointed_back_at_the_previous_image(self):
+        old, new = "aa" * 32, "bb" * 32
+        seen = []
+
+        def probe(cfg, baseline=False):
+            seen.append(cfg.runtime.probe_image)
+            return 0, [{"probe": "network", "status": "PASS", "detail": "blocked"}]
+
+        infos = (
+            {"present": True, "id": old, "pin_by_id": f"sha256:{old}"},
+            {"present": True, "id": new, "pin_by_id": f"sha256:{new}"},
+        )
+        cfg, original, result, _info, run, _probed = self.pull(self.REF, infos, probe)
+        self.assertEqual([c.args[0] for c in run.call_args_list],
+                         [["podman", "pull", self.REF], ["podman", "tag", old, self.REF]])
+        self.assertEqual(seen, [f"sha256:{new}"])
+        self.assertEqual(cfg.runtime.probe_image, original)
+        self.assertTrue(result["restored"])
+        self.assertFalse(result["adopted"])
+        self.assertEqual(result["roles"], ["runtime.image"])
+        self.assertEqual(result["pin_by_id"], f"sha256:{new}")
+        self.assertEqual(result["probe_note"], "ran inside the new image")
+        self.assertEqual(result["rc"], 0)
+
+    def test_an_unconfigured_tag_does_not_move_the_configured_images(self):
+        ref = "docker.io/library/alpine:3.20"
+        new = "cc" * 32
+
+        def probe(cfg, baseline=False):
+            return 0, [{"probe": "network", "status": "PASS", "detail": "blocked"}]
+
+        infos = ({"present": True, "id": new, "pin_by_id": f"sha256:{new}"},)
+        cfg, original, result, info, run, _probed = self.pull(ref, infos, probe)
+        self.assertEqual(info.call_count, 1)  # nothing configured used this tag, so nothing to restore
+        self.assertEqual([c.args[0] for c in run.call_args_list], [["podman", "pull", ref]])
+        self.assertFalse(result["restored"])
+        self.assertFalse(result["adopted"])
+        self.assertEqual(result["roles"], [])
+        self.assertEqual(cfg.runtime.probe_image, original)
+        self.assertEqual(cfg.runtime.image, self.REF)
+
+    def test_a_configured_tag_that_was_not_local_is_adopted(self):
+        new = "dd" * 32
+
+        def probe(cfg, baseline=False):
+            return 1, [{"probe": "network", "status": "FAIL", "detail": "open"}]
+
+        infos = (
+            {"present": False, "pinned": False},
+            {"present": True, "id": new, "pin_by_id": f"sha256:{new}"},
+        )
+        _cfg, _original, result, _info, run, _probed = self.pull(self.REF, infos, probe)
+        self.assertEqual([c.args[0] for c in run.call_args_list], [["podman", "pull", self.REF]])
+        self.assertTrue(result["adopted"])
+        self.assertFalse(result["restored"])
+        self.assertEqual(result["rc"], 1)
+        self.assertEqual(result["probe_note"], "ran inside the new image")
+
+    def test_a_new_image_that_cannot_run_the_suite_is_not_what_the_probes_tested(self):
+        old, new = "ee" * 32, "ff" * 32
+        seen = []
+
+        def probe(cfg, baseline=False):
+            seen.append(cfg.runtime.probe_image)
+            if cfg.runtime.probe_image.startswith("sha256:"):
+                raise runtime.LaunchError("the image has no python3")
+            return 0, [{"probe": "network", "status": "PASS", "detail": "blocked"}]
+
+        infos = (
+            {"present": True, "id": old, "pin_by_id": f"sha256:{old}"},
+            {"present": True, "id": new, "pin_by_id": f"sha256:{new}"},
+        )
+        cfg, original, result, _info, _run, _probed = self.pull(self.REF, infos, probe)
+        self.assertEqual(seen, [f"sha256:{new}", original])
+        self.assertEqual(cfg.runtime.probe_image, original)
+        self.assertIn("not the contents of the new image", result["probe_note"])
+        self.assertEqual(result["rc"], 0)
+        self.assertTrue(result["restored"])
+
+    def test_a_failed_retag_says_that_launch_would_use_the_new_image(self):
+        old, new = "11" * 32, "22" * 32
+
+        def run(cmd, check=False):
+            if cmd[:2] == ["podman", "tag"]:
+                raise subprocess.CalledProcessError(1, cmd)
+            return _completed(cmd)
+
+        infos = (
+            {"present": True, "id": old, "pin_by_id": f"sha256:{old}"},
+            {"present": True, "id": new, "pin_by_id": f"sha256:{new}"},
+        )
+        cfg = Config()
+        with mock.patch.object(runtime, "image_info", side_effect=infos), \
+                mock.patch.object(runtime.subprocess, "run", side_effect=run), \
+                mock.patch.object(runtime, "probe", side_effect=AssertionError("probed before the tag was restored")):
+            with self.assertRaises(runtime.LaunchError) as cm:
+                runtime.pull_update(cfg, self.REF)
+        self.assertIn(f"podman tag {old} {self.REF}", str(cm.exception))
+        self.assertIn("launches the new image", str(cm.exception))
+        self.assertEqual(cfg.runtime.probe_image, Config().runtime.probe_image)
+
+    def test_probe_image_is_restored_when_the_probe_run_fails(self):
+        new = "33" * 32
+        cfg = Config()
+        original = cfg.runtime.probe_image
+        infos = ({"present": True, "id": new, "pin_by_id": f"sha256:{new}"},)
+
+        def probe(c, baseline=False):
+            raise RuntimeError("probe crashed")
+
+        with mock.patch.object(runtime, "image_info", side_effect=infos), \
+                mock.patch.object(runtime.subprocess, "run", side_effect=lambda *a, **k: _completed(a[0])), \
+                mock.patch.object(runtime, "probe", side_effect=probe):
+            with self.assertRaises(RuntimeError):
+                runtime.pull_update(cfg, "docker.io/library/alpine:3.20")
+        self.assertEqual(cfg.runtime.probe_image, original)
+
+
 if __name__ == "__main__":
     unittest.main()

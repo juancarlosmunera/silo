@@ -7,6 +7,9 @@
 #   journalctl --user -u silo -f            # startup, gateway alerts
 #
 # Adjust ExecStart if silo lives somewhere else or you use a venv (ExecStart=%h/silo/.venv/bin/silo up).
+#
+# The API key stays in a vault. This unit only starts silo. Load the token from the vault into
+# the service environment when the service starts. It does not belong on an Environment= line here.
 
 [Unit]
 Description=silo: sandboxed local LLM (sandbox and gateway)
@@ -21,6 +24,23 @@ KillMode=mixed
 TimeoutStopSec=45
 Restart=on-failure
 RestartSec=15
+
+# The gateway is part of the trusted computing base: it parses JSON from the client and from the
+# runtime, as this user. These settings confine that process. They also apply to the podman child,
+# so the directories podman writes stay writable (its store, its config, and the user runtime
+# directory). A model directory under the home directory stays readable, which is all silo does
+# with it. AF_NETLINK is there because rootless podman uses it to build the sandbox's network
+# namespace, including --network=none.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.local/state/silo %h/.local/share/containers %h/.config/containers %t
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
 
 [Install]
 WantedBy=default.target

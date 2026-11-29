@@ -252,6 +252,11 @@ def run_checks(cfg: Config, sealed: bool | None = None) -> list[Check]:
     else:
         add(Check("seccomp action", WARN, "errno: denied syscalls fail quietly, so a compromised runtime can "
                   "keep probing", 'runtime.seccomp_action = "kill" once your model runs cleanly'))
+    if cfg.runtime.cpus is None:
+        add(Check("cpu cap", WARN, "unset: the sandbox can use every core on the machine",
+                  "set runtime.cpus (examples/silo.strict.toml sets one)"))
+    else:
+        add(Check("cpu cap", OK, f"{cfg.runtime.cpus} cores"))
     if cfg.runtime.runsc is not None:
         add(Check("exec lock", WARN, "not available on gVisor (it has no seccomp user notification): programs in "
                   "the image can be executed inside the sandbox", "this is part of the trade for the second kernel "
@@ -281,7 +286,8 @@ def run_checks(cfg: Config, sealed: bool | None = None) -> list[Check]:
         key = "with" if cfg.gateway.api_key_env else "without"
         add(Check("browser origins", WARN, f"{', '.join(cfg.gateway.allowed_origins)} may call the gateway {key} an "
                   "API key: any script running on those pages can too, and the page renders the output",
-                  "set gateway.api_key_env, and make sure the client does not render remote images or HTML"
+                  "set gateway.api_key_env (the token stays in a vault; the config only names the variable), "
+                  "and make sure the client does not render remote images or HTML"
                   if not cfg.gateway.api_key_env else "make sure the client does not render remote images or HTML"))
     checks.extend(session_checks())
     return checks

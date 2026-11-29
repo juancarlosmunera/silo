@@ -198,7 +198,7 @@ runtime two seconds and then kills it, where it otherwise waits up to ten.
 
 | If this happens | What still stands |
 |---|---|
-| A crafted model file or prompt takes over the runtime | Everything in the README, enforced inside gVisor: no network, no capabilities, nowhere to write a binary, silo's seccomp profile. Its system calls go to gVisor, not to your kernel. |
+| A crafted model file or prompt takes over the runtime | The controls in the [reference](REFERENCE.md#how-it-works), enforced inside gVisor: no network, no capabilities, nowhere to write a binary, silo's seccomp profile. Its system calls go to gVisor, not to your kernel. |
 | It breaks out of gVisor's kernel and runs as the sentry | It is an unprivileged UID that owns nothing on the host, with no capabilities, no network interface but loopback, a root directory with nothing in it, and gVisor's seccomp filter around it. It reaches files only through the gofer. SELinux does not confine it. |
 | It takes over the gofer as well | It runs as your user, inside a user namespace, with a seccomp filter and no network interface but loopback. Its root is the container's filesystem, mounted read-only like the model directory; the socket directory is the only thing it can write to. From here a host kernel vulnerability is what is left. |
 | In every one of these | What the model writes still reaches you through the gateway. The limits on output described in the README apply unchanged. |

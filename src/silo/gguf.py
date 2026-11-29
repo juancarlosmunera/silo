@@ -16,6 +16,7 @@ Format: https://github.com/ggml-org/ggml/blob/master/docs/gguf.md
 
 from __future__ import annotations
 
+import hashlib
 import struct
 from dataclasses import dataclass, field
 from typing import BinaryIO
@@ -72,6 +73,8 @@ class GGUFInfo:
     data_offset: int
     types: dict[str, int] = field(default_factory=dict)
     chat_template_bytes: int = 0
+    chat_template: str | None = None
+    chat_template_sha256: str | None = None
 
     def summary(self) -> str:
         types = ", ".join(f"{name}x{count}" for name, count in sorted(self.types.items()))
@@ -150,7 +153,7 @@ def validate(fh: BinaryIO, size: int) -> GGUFInfo:
         raise GGUFError(f"implausible counts: {n_tensors} tensors, {n_kv} metadata keys")
 
     keys: set[str] = set()
-    alignment, template_bytes = DEFAULT_ALIGNMENT, 0
+    alignment, template, template_bytes = DEFAULT_ALIGNMENT, None, 0
     for _ in range(n_kv):
         key = r.string("metadata key", MAX_KEY)
         if not key:
@@ -166,8 +169,9 @@ def validate(fh: BinaryIO, size: int) -> GGUFInfo:
                 raise GGUFError("general.alignment must be a power-of-two UINT32")
             alignment = value
         elif key == "tokenizer.chat_template":
-            if vtype != STRING:
+            if vtype != STRING or not isinstance(value, str):
                 raise GGUFError("tokenizer.chat_template must be a string")
+            template = value
             template_bytes = r.pos - start - 8
 
     names: set[str] = set()
@@ -218,4 +222,5 @@ def validate(fh: BinaryIO, size: int) -> GGUFInfo:
         previous_end, previous = end, name
     if unknown:
         raise UnknownTensorType(f"unknown tensor type(s) {sorted(unknown)}: newer than silo's table, or not a ggml type")
-    return GGUFInfo(version, n_tensors, n_kv, alignment, data_offset, types, template_bytes)
+    digest = hashlib.sha256(template.encode()).hexdigest() if template is not None else None
+    return GGUFInfo(version, n_tensors, n_kv, alignment, data_offset, types, template_bytes, template, digest)

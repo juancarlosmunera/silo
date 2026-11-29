@@ -116,6 +116,26 @@ class IntakeTests(unittest.TestCase):
         finally:
             manifest_path.unlink(missing_ok=True)
 
+    def test_chat_template_is_recorded(self):
+        template = "{{ messages }}\x1b[2J"
+        raw = template.encode()
+        key = b"tokenizer.chat_template"
+        body = struct.pack("<Q", len(key)) + key + struct.pack("<IQ", 8, len(raw)) + raw
+        header = b"GGUF" + struct.pack("<IQQ", 3, 0, 1) + body
+        self.put("m.gguf", header + b"\0" * (-len(header) % 32))
+        verdict = self.verdicts()["m.gguf"]
+        self.assertTrue(verdict.ok)
+        self.assertEqual(verdict.chat_template, template)
+        manifest_path = self.root.parent / f"{self.root.name}-template.json"
+        try:
+            intake.write_manifest(intake.build_manifest(self.root, intake.scan(self.root), progress=False),
+                                  manifest_path)
+            stored = json.loads(manifest_path.read_text())["files"]["m.gguf"]["chat_template_sha256"]
+            self.assertEqual(stored, verdict.chat_template_sha256)
+            self.assertEqual(len(stored), 64)
+        finally:
+            manifest_path.unlink(missing_ok=True)
+
     def test_verify_without_manifest(self):
         problems = intake.verify(self.root, self.root / "nope.json")
         self.assertEqual(len(problems), 1)
