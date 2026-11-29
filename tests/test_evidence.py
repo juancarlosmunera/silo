@@ -234,7 +234,8 @@ class AuditSummaryTests(unittest.TestCase):
                          ("failed", "left processes running", ["connector (pid 5)"]))
         self.assertEqual(summary["probe_exec_refusals"], 3)  # never counted against the model
         self.assertEqual(summary["unlinked"], {"requests": 1, "exec_refusals": 1})
-        self.assertEqual(summary["trimmed"], [{"ts": "t8", "dropped_bytes": 100}])
+        self.assertEqual(summary["trimmed"], [{"ts": "t8", "since": None, "trims": None, "dropped_bytes": 100,
+                                               "dropped_lines": None, "dropped_alerts": None, "dropped_severe": None}])
         self.assertEqual((summary["first"], summary["last"], summary["records"]), ("t0", "t12", len(entries)))
 
     def test_a_forged_launch_id_is_not_a_launch(self):
@@ -387,7 +388,7 @@ class ReportingTests(unittest.TestCase):
                     rc = cli.cmd_evidence(cfg, argparse.Namespace(json=False))
                 self.assertEqual(rc, expected, out.getvalue())
             self.assertIn("host.kernel: 7.3.5 -> 7.4.0", out.getvalue())
-            self.assertIn("older records were dropped", out.getvalue())
+            self.assertIn("alerts among them perhaps", out.getvalue())
             out = io.StringIO()
             with mock.patch.object(runtime, "conditions", return_value=conditions()), contextlib.redirect_stdout(out):
                 self.assertEqual(cli.cmd_evidence(cfg, argparse.Namespace(json=True)), 0)
@@ -395,6 +396,14 @@ class ReportingTests(unittest.TestCase):
             self.assertTrue(report["probe_record"]["sha256"].startswith("sha256:"))
             self.assertEqual(report["audit_log"]["launches"][0]["stopped"], "verified")
             self.assertIn("Contained as claimed", report["conclusion"])
+
+    def test_a_trim_note_says_whether_any_alert_was_dropped(self):
+        note = {"event": "audit_trimmed", "ts": "t2", "since": "t1", "trims": 3, "dropped_bytes": 900,
+                "dropped_lines": 12, "dropped_alerts": 0, "dropped_severe": 0}
+        self.assertIn("all routine", cli.format_audit(note))
+        self.assertIn("including 2 alert(s) and 1 finding", cli.format_audit({**note, "dropped_alerts": 2,
+                                                                               "dropped_severe": 1}))
+        self.assertIn("alerts among them perhaps", cli.format_audit({"event": "audit_trimmed", "dropped_bytes": 4}))
 
     def test_refusals_a_probe_run_provoked_are_labelled(self):
         line = cli.format_audit({"event": "exec_refused", "launch": "probe-20261129T100000Z-00000001", "pid": 3,

@@ -21,13 +21,17 @@
   and whether it still applies, the claims, the model manifest, the audit log per launch, and a
   conclusion that goes no further than the evidence.
 - The systemd unit does not restart a launch that silo refused (exit status 3).
+- When the audit log reaches its cap, routine lines are dropped before alerts, and alerts before
+  findings, exec refusals, launches and stops. A single line counts what every cut has dropped of
+  each kind. The log is cut back to three quarters of the cap, so a full log is rewritten once every
+  few megabytes instead of on every request.
 - The README is the short guide. Controls, measurements, settings and the code map are in
   [docs/REFERENCE.md](docs/REFERENCE.md).
 - The gateway forwards only the response fields it names. A string in any other field is removed,
   recorded, and in enforce mode can withhold the completion. Every string that is forwarded is scanned.
 - `silo intake` prints a model's chat template, escaped, and records the template's SHA-256 in the manifest.
 - `silo audit` prints alerts, refusals and rejected requests. Prompts stay out of that output unless
-  `--content` is given. The audit log is capped at 32 MiB; the newest lines are kept.
+  `--content` is given. The audit log is capped at 32 MiB.
 - `silo pull --update TAG` pulls a tag, runs the escape probes, and prints the new image ID to paste
   into `silo.toml`. A tag that `silo up` already uses is pointed back at the previous image. Launch
   still never pulls.
