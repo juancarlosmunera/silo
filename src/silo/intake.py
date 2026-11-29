@@ -43,6 +43,8 @@ class Verdict:
     ok: bool
     kind: str
     reason: str
+    chat_template: str | None = None
+    chat_template_sha256: str | None = None
 
 
 def _magic_problem(head: bytes) -> str | None:
@@ -83,7 +85,7 @@ def classify(root: Path, path: Path) -> Verdict:
                 return Verdict(rel, False, "unknown", str(exc))
             except gguf.GGUFError as exc:
                 return Verdict(rel, False, "gguf", str(exc))
-            return Verdict(rel, True, "gguf", info.summary())
+            return Verdict(rel, True, "gguf", info.summary(), info.chat_template, info.chat_template_sha256)
         if ext == ".safetensors":
             if len(head) < 9:
                 return Verdict(rel, False, "safetensors", "truncated header")
@@ -156,12 +158,17 @@ def build_manifest(root: Path, verdicts: list[Verdict], progress: bool = True) -
     for v in verdicts:
         path = root / v.path
         st = path.stat()
-        files[v.path] = {
+        record = {
             "kind": v.kind,
             "size": st.st_size,
             "mtime_ns": st.st_mtime_ns,
             "sha256": sha256_file(path, progress=progress),
         }
+        # The file hash already changes when the template does. This one is so the template can be
+        # compared without reading the GGUF again.
+        if v.chat_template_sha256:
+            record["chat_template_sha256"] = v.chat_template_sha256
+        files[v.path] = record
     return {"version": 1, "root": str(root), "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "files": files}
 

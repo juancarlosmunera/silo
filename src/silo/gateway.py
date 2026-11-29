@@ -9,8 +9,9 @@ piping bytes:
 
   * route allowlist (OpenAI-compatible inference endpoints + /health), matched verbatim; no admin,
     slots, props, metrics, web UI, LoRA control or static files;
-  * every request and response body is parsed as JSON and re-serialised, so what was inspected is
-    byte-for-byte what is forwarded (no parser differentials between the gateway and either side);
+  * every request and response body is parsed as JSON and re-serialised. Responses are projected
+    onto a field allowlist first, so a field the gateway does not name never reaches the client, and
+    what was inspected is byte-for-byte what is forwarded;
   * the gateway chooses the response Content-Type (JSON or SSE, never the upstream's) and adds
     nosniff + a deny-all CSP, so a compromised runtime cannot serve HTML or script to a browser that
     happens to open the gateway URL;
@@ -43,7 +44,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from silo import connector, hostrules, scanner, toolpolicy
+from silo import connector, execlock, hostrules, scanner, toolpolicy
 from silo.config import Config, ConfigError
 
 ROUTES: dict[str, set[str]] = {
@@ -118,15 +119,20 @@ class AuditLog:
     def write(self, entry: dict) -> None:
         line = (json.dumps(entry, separators=(",", ":")) + "\n").encode()
         with self._lock:
-            fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            # O_RDWR, not O_APPEND: the cap rewrites the file, and both writers flock it.
+            fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
             try:
-                os.write(fd, line)
+                execlock.append_audit_fd(fd, line)
             finally:
                 os.close(fd)
 
 
 def _no_constants(name: str):
     raise ValueError(f"non-standard JSON constant {name}")
+
+
+def _dumps(value) -> bytes:
+    return json.dumps(value, separators=(",", ":"), allow_nan=False).encode("ascii")
 
 
 def canonical(data: bytes) -> tuple[object, bytes]:
@@ -136,7 +142,174 @@ def canonical(data: bytes) -> tuple[object, bytes]:
     overflow to infinity) and RecursionError for pathological nesting; callers treat both as invalid.
     """
     value = json.loads(data, parse_constant=_no_constants)
-    return value, json.dumps(value, separators=(",", ":"), allow_nan=False).encode("ascii")
+    return value, _dumps(value)
+
+
+# Response allowlist. A compromised runtime can put text in any JSON field. Only the fields named
+# here are forwarded, and every string that remains is scanned. logprobs are not forwarded: their
+# token strings are model-authored text outside the completion. A null or a bare number in an
+# unlisted field is removed quietly; a string is recorded and, in enforce mode, can withhold the
+# completion.
+STRING, NUMBER, SCALAR, NUMMAP, NUMLIST = "str", "num", "scalar", "nummap", "numlist"
+_ERROR = {"message": STRING, "type": STRING, "param": STRING, "code": SCALAR}
+_TOOL_FN = {"name": STRING, "arguments": STRING}
+_TOOL_CALL = {"id": STRING, "type": STRING, "index": NUMBER, "function": _TOOL_FN}
+_PART = {"type": STRING, "text": STRING}  # an image URL or any other part is not a text part
+_MESSAGE = {
+    "role": STRING,
+    "content": ("one", STRING, [_PART]),
+    "reasoning_content": STRING,
+    "reasoning": STRING,
+    "refusal": STRING,
+    "tool_calls": [_TOOL_CALL],
+    "function_call": _TOOL_FN,
+}
+_CHOICE = {
+    "index": NUMBER,
+    "finish_reason": STRING,
+    "message": _MESSAGE,
+    "delta": _MESSAGE,
+    "text": STRING,
+}
+_USAGE = {"prompt_tokens": NUMBER, "completion_tokens": NUMBER, "total_tokens": NUMBER}
+_COMPLETION = {
+    "id": STRING, "object": STRING, "created": NUMBER, "model": STRING, "system_fingerprint": STRING,
+    "choices": [_CHOICE], "usage": _USAGE, "timings": NUMMAP, "error": _ERROR,
+}
+_RESPONSE_SCHEMA = {
+    "/health": {"status": STRING, "error": _ERROR},
+    "/v1/models": {"object": STRING, "data": [{"id": STRING, "object": STRING, "created": NUMBER,
+                                               "owned_by": STRING}], "error": _ERROR},
+    "/v1/chat/completions": _COMPLETION,
+    "/v1/completions": _COMPLETION,
+    "/v1/embeddings": {"object": STRING, "model": STRING, "usage": _USAGE, "error": _ERROR,
+                       "data": [{"object": STRING, "index": NUMBER, "embedding": NUMLIST}]},
+}
+
+
+class _Omit:
+    pass
+
+
+_OMIT = _Omit()
+
+
+def _is_num(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _matches(value, schema) -> bool:
+    if schema == STRING:
+        return value is None or isinstance(value, str)
+    if schema == NUMBER:
+        return _is_num(value)
+    if schema == SCALAR:
+        return value is None or isinstance(value, (str, bool)) or _is_num(value)
+    if schema in (NUMMAP, NUMLIST) or isinstance(schema, (dict, list)):
+        return isinstance(value, dict if schema == NUMMAP or isinstance(schema, dict) else list)
+    if isinstance(schema, tuple) and schema and schema[0] == "one":
+        return any(_matches(value, alt) for alt in schema[1:])
+    raise TypeError(f"bad response schema {schema!r}")
+
+
+def _strings(value) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        out = []
+        for item in value.values():
+            out.extend(_strings(item))
+        return out
+    if isinstance(value, list):
+        out = []
+        for item in value:
+            out.extend(_strings(item))
+        return out
+    return []
+
+
+def _project(value, schema, path: str, dropped: list[tuple[str, list[str]]]):
+    """Return the allowlisted value, or _OMIT when the value does not belong in the output."""
+    if isinstance(schema, tuple) and schema and schema[0] == "one":
+        for alt in schema[1:]:
+            if _matches(value, alt):
+                return _project(value, alt, path, dropped)
+        strings = _strings(value)
+        if strings:
+            dropped.append((path, strings))
+        return _OMIT
+    if schema == STRING:
+        if value is None or isinstance(value, str):
+            return value
+    elif schema == NUMBER:
+        if _is_num(value):
+            return value
+    elif schema == SCALAR:
+        if value is None or isinstance(value, (str, bool)) or _is_num(value):
+            return value
+    elif schema == NUMMAP and isinstance(value, dict):
+        out = {}
+        for key, item in value.items():
+            child = f"{path}.{key}" if path else key
+            if _is_num(item):
+                out[key] = item
+            else:
+                strings = _strings(item)
+                if strings:
+                    dropped.append((child, strings))
+        return out
+    elif schema == NUMLIST and isinstance(value, list):
+        out = []
+        for index, item in enumerate(value):
+            if _is_num(item):
+                out.append(item)
+            else:
+                strings = _strings(item)
+                if strings:
+                    dropped.append((f"{path}[{index}]", strings))
+        return out
+    elif isinstance(schema, list) and isinstance(value, list):
+        out = []
+        for index, item in enumerate(value):
+            projected = _project(item, schema[0], f"{path}[{index}]", dropped)
+            if projected is not _OMIT:
+                out.append(projected)
+        return out
+    elif isinstance(schema, dict) and isinstance(value, dict):
+        out = {}
+        for key, item in value.items():
+            child = f"{path}.{key}" if path else key
+            if key not in schema:
+                strings = _strings(item)
+                if strings:
+                    dropped.append((child, strings))
+                continue
+            projected = _project(item, schema[key], child, dropped)
+            if projected is not _OMIT:
+                out[key] = projected
+        return out
+    strings = _strings(value)
+    if strings:
+        dropped.append((path, strings))
+    return _OMIT
+
+
+def project_response(path: str, payload: dict) -> tuple[dict, list[tuple[str, list[str]]]]:
+    """The response restricted to the allowlist for this route, and the strings that were removed."""
+    dropped: list[tuple[str, list[str]]] = []
+    projected = _project(payload, _RESPONSE_SCHEMA[path], "", dropped)
+    return projected if isinstance(projected, dict) else {}, dropped
+
+
+def _scan_strings(texts) -> list[scanner.Finding]:
+    seen, out = set(), []
+    for text in texts:
+        for finding in scanner.scan(text):
+            key = (finding.rule, finding.match)
+            if key not in seen:
+                seen.add(key)
+                out.append(finding)
+    return out
 
 
 def _route(target: str) -> str:
@@ -175,7 +348,8 @@ class Gateway:
         self.allowed_origins = frozenset(self.gw.allowed_origins)
         self.api_key = os.environ.get(self.gw.api_key_env) if self.gw.api_key_env else None
         if self.gw.api_key_env and not self.api_key:
-            raise ConfigError(f"gateway.api_key_env={self.gw.api_key_env} is set but the variable is empty")
+            raise ConfigError(f"gateway.api_key_env={self.gw.api_key_env} is set but the variable is empty. "
+                              "Keep the token in a vault and place it in that variable for this process.")
 
     def server(self) -> ThreadingHTTPServer:
         family = socket.AF_INET6 if ":" in self.gw.listen else socket.AF_INET
@@ -438,9 +612,9 @@ def _make_handler(gw: Gateway):
                 if ctype == SSE_TYPE:
                     if not stream or status != 200:
                         raise Reject(502, "unexpected event stream from model sandbox")
-                    self._relay_stream(resp, sock, deadline, calls, entry)
+                    self._relay_stream(resp, sock, deadline, calls, entry, path)
                 elif ctype == JSON_TYPE:
-                    self._relay_json(resp, sock, status, deadline, calls, entry)
+                    self._relay_json(resp, sock, status, deadline, calls, entry, path)
                 else:
                     raise Reject(502, "unexpected content type from model sandbox")
             finally:
@@ -456,20 +630,32 @@ def _make_handler(gw: Gateway):
                 pass
             return resp.read1(65536)
 
-        def _relay_json(self, resp, sock, status: int, deadline: float, calls, entry: dict) -> None:
+        def _prepare(self, payload: dict, route: str, entry: dict) -> tuple[dict, bytes, list]:
+            """Allowlist the payload and scan every string that was kept or removed."""
+            payload, dropped = project_response(route, payload)
+            out = _dumps(payload)
+            texts = _strings(payload)
+            for _where, strings in dropped:
+                texts.extend(strings)
+            findings = _scan_strings(texts) if cfg.scanner != "off" else []
+            if dropped:
+                entry["dropped_keys"] = [where for where, _strings in dropped]
+            return payload, out, findings
+
+        def _relay_json(self, resp, sock, status: int, deadline: float, calls, entry: dict, route: str) -> None:
             data = bytearray()
             while chunk := self._read_some(resp, sock, deadline):
                 data += chunk
                 if len(data) > cfg.max_response_bytes:
                     raise Reject(502, "model response exceeded size cap")
             try:
-                payload, out = canonical(bytes(data))
+                payload, _raw = canonical(bytes(data))
             except (ValueError, RecursionError):
                 raise Reject(502, "model sandbox returned invalid JSON") from None
             if not isinstance(payload, dict):
                 raise Reject(502, "model sandbox returned a non-object JSON body")
+            payload, out, findings = self._prepare(payload, route, entry)
             text = scanner.extract_text(payload)
-            findings = scanner.scan(text) if cfg.scanner != "off" else []
             entry.update(resp_bytes=len(out), resp_sha256=_sha256(out),
                          findings=[f.as_dict() for f in findings], tool_calls=scanner.tool_call_names(payload))
             if cfg.log_content:
@@ -483,13 +669,15 @@ def _make_handler(gw: Gateway):
             self._audit(entry)  # the record exists before the client can act on the output
             self._send(status, JSON_TYPE, out)
 
-        def _relay_stream(self, resp, sock, deadline: float, calls, entry: dict) -> None:
+        def _relay_stream(self, resp, sock, deadline: float, calls, entry: dict, route: str) -> None:
             hold = cfg.scanner == "enforce"  # deliver nothing until the whole completion is known clean
             stream_scan = scanner.StreamScanner()
             digest = hashlib.sha256()
             held: list[bytes] = []
             tools: list[str] = []
             text: list[str] = []
+            extra: list[scanner.Finding] = []
+            removed: list[str] = []
             total, dropped, pending, done = 0, 0, b"", False
 
             def emit(event: bytes) -> None:
@@ -523,11 +711,14 @@ def _make_handler(gw: Gateway):
                             done = True
                             break
                         try:
-                            payload, out = canonical(data)
+                            payload, _raw = canonical(data)
                         except (ValueError, RecursionError):
                             raise Reject(502, "model sandbox sent a malformed stream event") from None
                         if not isinstance(payload, dict):
                             raise Reject(502, "model sandbox sent a malformed stream event")
+                        event_entry: dict = {}
+                        payload, out, findings = self._prepare(payload, route, event_entry)
+                        removed.extend(event_entry.get("dropped_keys", []))
                         if scanner.has_tool_calls(payload) and not cfg.allow_tools:
                             raise Reject(502, "model emitted tool calls while gateway.allow_tools = false")
                         calls.check(payload)
@@ -536,13 +727,29 @@ def _make_handler(gw: Gateway):
                         if cfg.log_content:
                             text.append(delta)
                         if cfg.scanner != "off":
+                            # The window catches a pattern split across tokens. The per-event scan
+                            # covers strings the window does not see, including fields that were removed.
                             new = stream_scan.feed(delta)
+                            seen = {(f.rule, f.match) for f in stream_scan.findings}
+                            for finding in findings:
+                                if (finding.rule, finding.match) not in seen:
+                                    seen.add((finding.rule, finding.match))
+                                    extra.append(finding)
+                                    new.append(finding)
                             if hold and scanner.blocking(new):
                                 raise Reject(502, "completion blocked by silo output policy")
                         emit(b"data: " + out + b"\n\n")
             finally:
+                if removed:
+                    entry["dropped_keys"] = removed
+                seen, findings = set(), []
+                for finding in [*stream_scan.findings, *extra]:
+                    key = (finding.rule, finding.match)
+                    if key not in seen:
+                        seen.add(key)
+                        findings.append(finding)
                 entry.update(resp_bytes=total, resp_sha256=digest.hexdigest(), dropped_lines=dropped,
-                             findings=[f.as_dict() for f in stream_scan.findings], tool_calls=sorted(set(tools)))
+                             findings=[f.as_dict() for f in findings], tool_calls=sorted(set(tools)))
                 if cfg.log_content:
                     entry["response_text"] = "".join(text)
             entry["status"] = 200

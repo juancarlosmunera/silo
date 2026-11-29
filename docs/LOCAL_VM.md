@@ -181,7 +181,7 @@ as long as any interface besides loopback exists. After an update, run `silo doc
 
 | If this happens | What still stands |
 |---|---|
-| A crafted model file or prompt takes over the runtime, inside silo's sandbox | Everything in the README: no network, no privileges, nowhere to write a binary. |
+| A crafted model file or prompt takes over the runtime, inside silo's sandbox | The controls in the [reference](REFERENCE.md#how-it-works): no network, no privileges, nowhere to write a binary. |
 | It breaks out of that sandbox through a kernel bug and becomes root in the guest | The guest has no network device and holds nothing of yours. Your machine is on the other side of KVM. |
 | It breaks out of the VM | It runs as your account, inside the QEMU process. QEMU's own seccomp filter forbids that process to fork, execute programs or change privileges, which limits what an attacker can do from there but is not a second sandbox. |
 | In every one of these | What the model writes still reaches you through the tunnel. The limits on output described in the README apply unchanged. |

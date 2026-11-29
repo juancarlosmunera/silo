@@ -13,6 +13,7 @@ a short JSON description that names the container's first process. The superviso
   * refuses every later one with EPERM, or, with seccomp_action = "kill", kills the process that
     made the call, as a seccomp kill would;
   * records each refusal in silo's audit log (a sample of them once there are more than a hundred).
+    The log is capped; the gateway writes it too, and the two flock the file.
 
 The decision never looks at the arguments of the call, only at which call it is, so the usual
 objection to continuing a notified syscall (the target can change its arguments after they were
@@ -198,6 +199,45 @@ def _drop_privileges(uid: int, keep_kill: bool) -> None:
 
 REPORT_FIRST = 100       # refusals recorded one by one; after that one line per REPORT_EVERY
 REPORT_EVERY = 10_000    # so that a sandbox looping on execve cannot fill the disk through the logs
+# The gateway writes the same file. A client that loops on requests must not be able to fill the disk
+# either, so the file is rewritten down to the newest lines once it passes this size.
+AUDIT_MAX_BYTES = 32 << 20
+
+
+def _trim_note(dropped: int) -> bytes:
+    return (json.dumps({"event": "audit_trimmed", "dropped_bytes": dropped}, separators=(",", ":")) + "\n").encode()
+
+
+def append_audit_fd(fd: int, line: bytes, limit: int = AUDIT_MAX_BYTES) -> None:
+    """Append one JSON line to the audit log, keeping the file at or under `limit` bytes.
+
+    Callers flock, including the gateway's own writer. The newest complete lines are kept. One
+    line may itself be larger than the cap (a request recorded in full); it is kept on its own.
+    """
+    if not line.endswith(b"\n"):
+        line += b"\n"
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        size = os.fstat(fd).st_size
+        if size + len(line) <= limit:
+            os.lseek(fd, 0, os.SEEK_END)
+            os.write(fd, line)
+            return
+        os.lseek(fd, 0, os.SEEK_SET)
+        data = os.read(fd, size)
+        cuts = [index + 1 for index, byte in enumerate(data) if byte == 10]
+        cuts.append(len(data))  # keep nothing of the old file
+        chosen = len(data)
+        for cut in cuts:
+            if len(_trim_note(cut)) + (len(data) - cut) + len(line) <= limit:
+                chosen = cut
+                break
+        kept = data[chosen:]
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, _trim_note(chosen) + kept + line)
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
 
 
 def _reporter(audit_fd: int | None, name: str):
@@ -214,7 +254,7 @@ def _reporter(audit_fd: int | None, name: str):
         entry = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "silo": name, "event": "exec_refused",
                  "pid": pid, "syscall": syscall, "refused": refused, "outcome": outcome}
         try:
-            os.write(audit_fd, (json.dumps(entry, separators=(",", ":")) + "\n").encode())
+            append_audit_fd(audit_fd, (json.dumps(entry, separators=(",", ":")) + "\n").encode())
         except OSError:
             pass
     return report
@@ -227,7 +267,8 @@ def serve(listen: str, pidfile: str, kill: bool, audit: str | None, name: str, u
     listener.listen(1)
     with open(pidfile, "w") as fh:
         fh.write(f"{os.getpid()}\n")
-    audit_fd = os.open(audit, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600) if audit else None
+    # O_RDWR so the cap can rewrite the file. O_APPEND would ignore the offsets that rewrite uses.
+    audit_fd = os.open(audit, os.O_RDWR | os.O_CREAT, 0o600) if audit else None
     print(f"execlock: ready, pid {os.getpid()}", file=sys.stderr, flush=True)
 
     listener.settimeout(ACCEPT_TIMEOUT)

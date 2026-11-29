@@ -1,3 +1,4 @@
+import hashlib
 import io
 import struct
 import unittest
@@ -55,10 +56,15 @@ class GGUFTests(unittest.TestCase):
         self.assertEqual((info.version, info.tensors, info.metadata), (3, 2, 5))
         self.assertEqual(info.types, {"F32": 1, "Q8_0": 1})
         self.assertEqual(info.chat_template_bytes, len("{{ messages }}"))
+        self.assertEqual(info.chat_template, "{{ messages }}")
+        self.assertEqual(info.chat_template_sha256, hashlib.sha256(b"{{ messages }}").hexdigest())
         self.assertIn("chat template", info.summary())
 
     def test_empty_model_header(self):
-        self.assertEqual(check(build()).tensors, 0)
+        info = check(build())
+        self.assertEqual(info.tensors, 0)
+        self.assertIsNone(info.chat_template)
+        self.assertIsNone(info.chat_template_sha256)
 
     def test_custom_alignment(self):
         kvs = GOOD_KVS + (kv("general.alignment", 4, struct.pack("<I", 64)),)

@@ -659,8 +659,9 @@ def image_info(image: str) -> dict:
         digests = [d for d in json.loads(digests) or [] if isinstance(d, str)]
     except json.JSONDecodeError:
         digests = []
+    pin = image_id if image_id.startswith("sha256:") else f"sha256:{image_id}"
     return {"image": image, "present": True, "pinned": is_pinned(image), "id": image_id,
-            "pin_by_id": f"sha256:{image_id}", "registry_digests": digests}
+            "pin_by_id": pin, "registry_digests": digests}
 
 
 def images(cfg: Config) -> list[dict]:
@@ -671,3 +672,59 @@ def pull(cfg: Config) -> list[dict]:
     for image in dict.fromkeys([cfg.runtime.image, cfg.runtime.probe_image]):
         subprocess.run(["podman", "pull", image], check=True)
     return images(cfg)
+
+
+_TAG_RE = re.compile(r"^[a-z0-9][A-Za-z0-9._/:@-]{0,254}$")
+
+
+def pull_update(cfg: Config, ref: str) -> dict:
+    """Pull a tag, run the escape probes, and leave `silo up` on the image it already launches.
+
+    The tag is a side reference. When it is the tag named in silo.toml, it is pointed back at the
+    previous image after the pull, and the new image is addressed only by the ID this returns.
+    Launch never pulls: `--pull=never` is unchanged.
+    """
+    if is_pinned(ref):
+        raise ConfigError("silo pull --update takes a tag. A pinned image does not move; "
+                          "this command prints the new ID to paste into silo.toml.")
+    if "@" in ref or not _TAG_RE.fullmatch(ref):
+        raise ConfigError(f"silo pull --update: {ref!r} is not an image tag")
+    roles = [name for name, image in (("runtime.image", cfg.runtime.image),
+                                      ("runtime.probe_image", cfg.runtime.probe_image)) if image == ref]
+    previous = None
+    if roles:
+        current = image_info(ref)
+        previous = current["id"] if current.get("present") else None
+    subprocess.run(["podman", "pull", ref], check=True)
+    pulled = image_info(ref)
+    if not pulled.get("present") or not pulled.get("id"):
+        raise LaunchError(f"podman pull {ref} did not leave an image to inspect")
+    restored = False
+    if previous and previous != pulled["id"]:
+        # Point the configured tag back before anything else launches it. The new image stays
+        # addressable by its ID. If this fails, the pull has already moved the tag.
+        try:
+            subprocess.run(["podman", "tag", previous, ref], check=True)
+        except subprocess.CalledProcessError as exc:
+            raise LaunchError(
+                f"podman pull moved {ref} onto a new image, and pointing the tag back at {previous} "
+                f"failed ({exc.returncode}). Until `podman tag {previous} {ref}` succeeds, `silo up` "
+                "launches the new image."
+            ) from exc
+        restored = True
+    original = cfg.runtime.probe_image
+    note = "ran inside the new image"
+    try:
+        cfg.runtime.probe_image = pulled["pin_by_id"]
+        try:
+            rc, results = probe(cfg)
+        except LaunchError:
+            cfg.runtime.probe_image = original
+            note = ("the new image cannot run the probe suite, so the probes ran in the configured "
+                    "probe image. That checks the sandbox, not the contents of the new image.")
+            rc, results = probe(cfg)
+    finally:
+        cfg.runtime.probe_image = original
+    return {"ref": ref, "pin_by_id": pulled["pin_by_id"], "restored": restored,
+            "roles": roles, "adopted": bool(roles) and not restored and not previous,
+            "probe_note": note, "rc": rc, "results": results}

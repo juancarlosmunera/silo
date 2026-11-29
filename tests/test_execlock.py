@@ -176,6 +176,48 @@ class KernelTests(unittest.TestCase):
                 self.assertEqual([event[3] for event in refusals], ["killed"])
                 self.assertIsNone(victim.poll(), "the supervisor killed a process that never called execve")
 
+    def test_audit_log_keeps_the_newest_lines_under_the_cap(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "audit.jsonl"
+            fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                for n in range(30):
+                    execlock.append_audit_fd(fd, f'{{"n":{n}}}\n'.encode(), limit=80)
+                os.lseek(fd, 0, os.SEEK_SET)
+                text = os.read(fd, 1 << 20)
+            finally:
+                os.close(fd)
+        self.assertLessEqual(len(text), 80)
+        self.assertTrue(text.startswith(b'{"event":"audit_trimmed"'))
+        self.assertTrue(text.endswith(b'{"n":29}\n'))
+        self.assertNotIn(b'"n":0', text)
+        # the lines that remain are whole JSON lines
+        for line in text.splitlines():
+            json.loads(line)
+
+    def test_one_line_bigger_than_the_cap_is_kept(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "audit.jsonl"
+            fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                execlock.append_audit_fd(fd, b'{"n":1}\n', limit=80)
+                execlock.append_audit_fd(fd, b'{"big":"' + b"x" * 200 + b'"}\n', limit=80)
+                os.lseek(fd, 0, os.SEEK_SET)
+                text = os.read(fd, 1 << 20)
+            finally:
+                os.close(fd)
+        self.assertGreater(len(text), 80)
+        self.assertTrue(text.startswith(b'{"event":"audit_trimmed"'))
+        self.assertIn(b'"big":"', text)
+        for line in text.splitlines():
+            json.loads(line)
+
     def test_refusals_are_recorded_one_by_one_then_sampled(self):
         lines = []
         with mock.patch("sys.stderr") as stderr:

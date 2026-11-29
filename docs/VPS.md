@@ -271,7 +271,7 @@ investigate on it. Delete the machine and build a new one. That is what keeping 
 
 | If this happens | What still stands |
 |---|---|
-| A crafted model file or prompt takes over the runtime, inside the sandbox | Everything in the README: no network, no privileges, nowhere to write a binary. |
+| A crafted model file or prompt takes over the runtime, inside the sandbox | The controls in the [reference](REFERENCE.md#how-it-works): no network, no privileges, nowhere to write a binary. |
 | It gets out of the container but still runs as the sandbox's UID | The host rule drops everything that UID sends, loopback included, and counts it. |
 | The `silo` account is taken over, for example through the gateway | No sudo. The sealed ruleset and the provider's firewall stop every outbound connection. Nothing else is on the machine. |
 | The whole machine is taken over (a kernel exploit, root) | Root can remove the host ruleset. The provider's firewall still denies outbound traffic, and the machine holds no keys, no role and no data. |

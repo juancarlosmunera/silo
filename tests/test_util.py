@@ -1,6 +1,13 @@
+import io
+import json
+import os
+import tempfile
 import unittest
+from contextlib import redirect_stdout
+from unittest import mock
 
 from silo import cli
+from silo.config import Config, state_root
 from silo.util import safe_text
 
 
@@ -32,6 +39,83 @@ class CliTests(unittest.TestCase):
 
     def test_config_errors_exit_2_without_a_traceback(self):
         self.assertEqual(cli.main(["--config", "/nonexistent/silo.toml", "status"]), 2)
+
+    def test_pull_update_and_audit_flags_parse(self):
+        parser = cli.build_parser()
+        pull = parser.parse_args(["pull", "--update", "python:3.13-slim"])
+        self.assertEqual((pull.command, pull.update), ("pull", "python:3.13-slim"))
+        audit = parser.parse_args(["audit", "--all", "--content"])
+        self.assertEqual((audit.command, audit.all, audit.content), ("audit", True, True))
+
+    def test_audit_output_hides_prompts_unless_content_is_asked_for(self):
+        entry = {
+            "ts": "t", "status": 200, "method": "POST", "path": "/v1/chat/completions",
+            "findings": [{"rule": "pipe-to-shell", "severity": "high"}],
+            "dropped_keys": ["choices[0].message.note"],
+            "request": {"messages": [{"content": "secret"}]},
+            "response_text": "answer\x1b[2J",
+        }
+        hidden = cli.format_audit(entry)
+        self.assertNotIn("secret", hidden)
+        self.assertNotIn("answer", hidden)
+        self.assertIn("pipe-to-shell(high)", hidden)
+        self.assertIn("dropped choices[0].message.note", hidden)
+        shown = cli.format_audit(entry, content=True)
+        self.assertIn("secret", shown)
+        self.assertIn("answer\\x1b[2J", shown)
+        self.assertNotIn("\x1b", shown)
+        self.assertIn("pid 12 killed", cli.format_audit(
+            {"event": "exec_refused", "pid": 12, "outcome": "killed"}))
+        self.assertIn("dropped_bytes 40", cli.format_audit({"event": "audit_trimmed", "dropped_bytes": 40}))
+
+    def test_only_alerts_are_interesting(self):
+        self.assertFalse(cli.interesting_audit({"status": 200, "path": "/health"}))
+        self.assertFalse(cli.interesting_audit({"event": "ready", "status": 200}))
+        self.assertFalse(cli.interesting_audit({"status": "500"}))
+        for entry in (
+            {"status": 404},
+            {"status": 200, "findings": [{}]},
+            {"rejected": "route not allowed"},
+            {"error": "client disconnected"},
+            {"dropped_keys": ["x"]},
+            {"event": "exec_refused"},
+            {"event": "audit_trimmed"},
+        ):
+            with self.subTest(entry=entry):
+                self.assertTrue(cli.interesting_audit(entry))
+
+    def test_audit_command_skips_quiet_lines_and_bad_json(self):
+        quiet = {"ts": "t", "status": 200, "method": "GET", "path": "/health"}
+        alert = {"ts": "t", "status": 502, "method": "POST", "path": "/v1/chat/completions",
+                 "rejected": "completion blocked", "request": {"x": "secret"}, "response_text": "hidden"}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmp}):
+            log = state_root() / "audit" / "default.jsonl"
+            log.parent.mkdir(parents=True)
+            log.write_text(json.dumps(quiet) + "\n" + json.dumps(alert) + "\nnot json\n1\n")
+            cfg = Config()
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(cli.cmd_audit(cfg, argparse_ns(all=False, content=False)), 0)
+            text = buf.getvalue()
+            self.assertNotIn("secret", text)
+            self.assertNotIn("/health", text)
+            self.assertIn("rejected: completion blocked", text)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(cli.cmd_audit(cfg, argparse_ns(all=True, content=True)), 0)
+            text = buf.getvalue()
+            self.assertIn("/health", text)
+            self.assertIn("secret", text)
+            self.assertIn("hidden", text)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(cli.cmd_audit(Config(name="absent"), argparse_ns(all=False, content=False)), 0)
+            self.assertIn("no audit log", buf.getvalue())
+
+
+def argparse_ns(**kwargs):
+    from argparse import Namespace
+    return Namespace(**kwargs)
 
 
 if __name__ == "__main__":

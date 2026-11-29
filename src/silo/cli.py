@@ -16,6 +16,7 @@ from silo.sandbox import HardeningError
 from silo.util import safe_text
 
 COLOR = sys.stdout.isatty()
+_TEMPLATE_SHOW = 2000  # characters of a chat template printed at intake; the hash is of the whole template
 
 
 def _c(text: str, code: str) -> str:
@@ -121,6 +122,14 @@ def cmd_intake(cfg: Config, args) -> int:
     for v in verdicts:
         mark = _c("✓", "32") if v.ok else _c("✗", "31")
         print(f" {mark} {safe_text(v.path):<60} {v.kind:<12} {v.reason}")
+        if v.chat_template_sha256:
+            print(f"   chat template sha256 {v.chat_template_sha256}")
+            shown = safe_text(v.chat_template or "")
+            if len(shown) > _TEMPLATE_SHOW:
+                shown = (shown[:_TEMPLATE_SHOW]
+                         + f"\n   ... truncated; the sha256 is of the full template ({len(v.chat_template)} characters)")
+            for line in shown.splitlines() or [""]:
+                print(f"   {line}")
     if rejected:
         print(f"\n{len(rejected)} file(s) rejected. Remove them from {root} (or obtain a safe format) and rerun.")
         if any(v.path.startswith((".cache/", ".git/")) for v in rejected):
@@ -201,6 +210,72 @@ def cmd_logs(cfg: Config, args) -> int:
     return runtime.logs(cfg, follow=args.follow)
 
 
+def interesting_audit(entry: dict) -> bool:
+    """A line worth showing by default: an alert, a refusal, or a request the gateway rejected."""
+    if entry.get("findings") or entry.get("rejected") or entry.get("error") or entry.get("dropped_keys"):
+        return True
+    if entry.get("event") in ("exec_refused", "audit_trimmed"):
+        return True
+    status = entry.get("status")
+    return isinstance(status, int) and status >= 400
+
+
+def format_audit(entry: dict, content: bool = False) -> str:
+    """One audit line for the terminal. Prompts and completions stay out unless content is asked for."""
+    parts = [str(entry.get("ts", ""))]
+    if entry.get("event"):
+        parts.append(str(entry["event"]))
+    if entry.get("status") is not None:
+        parts.append(str(entry["status"]))
+    if entry.get("method") and entry.get("path"):
+        parts.append(f"{entry['method']} {entry['path']}")
+    if entry.get("rejected"):
+        parts.append(f"rejected: {entry['rejected']}")
+    elif entry.get("error"):
+        parts.append(f"error: {entry['error']}")
+    findings = entry.get("findings")
+    if isinstance(findings, list) and findings:
+        parts.append(", ".join(f"{f.get('rule')}({f.get('severity')})" for f in findings if isinstance(f, dict)))
+    dropped = entry.get("dropped_keys")
+    if isinstance(dropped, list) and dropped:
+        parts.append("dropped " + ", ".join(map(str, dropped)))
+    calls = entry.get("tool_calls")
+    if isinstance(calls, list) and calls:
+        parts.append("tools " + ", ".join(map(str, calls)))
+    if entry.get("event") == "exec_refused":
+        parts.append(f"pid {entry.get('pid')} {entry.get('outcome')}")
+    if entry.get("event") == "audit_trimmed":
+        parts.append(f"dropped_bytes {entry.get('dropped_bytes')}")
+    if content:
+        if "request" in entry:
+            parts.append("request " + json.dumps(entry["request"], separators=(",", ":")))
+        if "response_text" in entry:
+            parts.append("response " + str(entry["response_text"]))
+    return safe_text("  ".join(parts))
+
+
+def cmd_audit(cfg: Config, args) -> int:
+    path = cfg.audit_log
+    if not path.is_file():
+        print(f"no audit log at {path}")
+        return 0
+    shown = 0
+    for line in path.read_text(errors="replace").splitlines():
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        if not args.all and not interesting_audit(entry):
+            continue
+        print(format_audit(entry, content=args.content))
+        shown += 1
+    if shown == 0:
+        print(f"no alerts in {path}")
+    return 0
+
+
 def _print_images(infos: list[dict]) -> int:
     missing = 0
     for info in infos:
@@ -224,7 +299,34 @@ def cmd_images(cfg: Config, args) -> int:
 
 
 def cmd_pull(cfg: Config, args) -> int:
+    if args.update:
+        return cmd_pull_update(cfg, args.update)
     return _print_images(runtime.pull(cfg))
+
+
+def cmd_pull_update(cfg: Config, ref: str) -> int:
+    _announce(cfg)
+    result = runtime.pull_update(cfg, ref)
+    print(result["ref"])
+    print(f"  new image ID:             {result['pin_by_id']}")
+    if result["restored"]:
+        print("  configured tag:           pointed back at the previous image, so silo up is unchanged")
+    elif result["adopted"]:
+        print(f"  configured tag:           {', '.join(result['roles'])} names this tag and it was not local.")
+        print("                            It now resolves to the new image. Paste the ID below to pin it.")
+    else:
+        print(f"  configured images:        unchanged ({cfg.runtime.image})")
+    print(f"  probes:                   {result['probe_note']}")
+    counts = {s: sum(r["status"] == s for r in result["results"]) for s in ("PASS", "FAIL", "WARN", "SKIP")}
+    print("  " + "  ".join(f"{k}={v}" for k, v in counts.items()))
+    for item in result["results"]:
+        if item["status"] != "PASS":
+            print(f"   {item['status']:<4} {safe_text(item['probe']):<30} {safe_text(item['detail'])}")
+    if result["rc"] == 0:
+        print(f"\nPaste this into silo.toml when you mean to run it:\n  image = \"{result['pin_by_id']}\"")
+    else:
+        print("\nProbes did not pass. Leave silo.toml as it is.")
+    return result["rc"]
 
 
 def cmd_probe(cfg: Config, args) -> int:
@@ -278,7 +380,14 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("status", help="show sandbox status")
     s = sub.add_parser("logs", help="show model runtime logs (control characters escaped)")
     s.add_argument("-f", "--follow", action="store_true")
-    sub.add_parser("pull", help="pull runtime and probe images and print how to pin them")
+    s = sub.add_parser("pull", help="pull runtime and probe images and print how to pin them")
+    s.add_argument("--update", metavar="TAG",
+                   help="pull TAG without changing the image `silo up` launches, run the escape probes, "
+                        "and print the new image ID")
+    s = sub.add_parser("audit", help="show alerts from the audit log (prompts stay hidden unless --content)")
+    s.add_argument("--all", action="store_true", help="show every record, not only alerts and refusals")
+    s.add_argument("--content", action="store_true",
+                   help="include prompts and completions (only present when gateway.log_content is on)")
     sub.add_parser("images", help="show the local runtime and probe images and how to pin them (no network)")
     s = sub.add_parser("probe", help="run the escape-probe suite inside a sandbox")
     s.add_argument("--baseline", action="store_true", help="run against a stock container for comparison")
@@ -290,7 +399,7 @@ def build_parser() -> argparse.ArgumentParser:
 COMMANDS = {
     "doctor": cmd_doctor, "seccomp": cmd_seccomp, "nft": cmd_nft, "intake": cmd_intake, "verify": cmd_verify,
     "up": cmd_up, "gateway": cmd_gateway, "down": cmd_down, "status": cmd_status, "logs": cmd_logs,
-    "pull": cmd_pull, "images": cmd_images, "probe": cmd_probe,
+    "pull": cmd_pull, "images": cmd_images, "probe": cmd_probe, "audit": cmd_audit,
 }
 
 

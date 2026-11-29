@@ -222,6 +222,21 @@ class ConfigTests(unittest.TestCase):
         cfg = config.load(write('[gateway]\nlisten = "0.0.0.0"\napi_key_env = "SILO_KEY"\n'))
         self.assertEqual(cfg.gateway.listen, "0.0.0.0")
 
+    def test_shipped_examples_load(self):
+        root = Path(__file__).resolve().parents[1] / "examples"
+        example = config.load(root / "silo.example.toml")
+        self.assertEqual((example.runtime.seccomp_action, example.gateway.scanner, example.runtime.cpus),
+                         ("errno", "monitor", None))
+        strict = config.load(root / "silo.strict.toml")
+        self.assertEqual(strict.runtime.seccomp_action, "kill")
+        self.assertEqual(strict.gateway.scanner, "enforce")
+        self.assertEqual(strict.runtime.cpus, 4.0)
+        self.assertEqual(strict.gateway.api_key_env, "SILO_API_KEY")
+        self.assertEqual(strict.gateway.listen, "127.0.0.1")
+        self.assertFalse(strict.gateway.allow_tools)
+        self.assertTrue(strict.runtime.exec_lock)
+        self.assertEqual(strict.model.file, "my-model-Q4_K_M.gguf")
+
 
 if __name__ == "__main__":
     unittest.main()

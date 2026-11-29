@@ -241,6 +241,14 @@ class RunChecksTests(unittest.TestCase):
         self.assertNotIn("AppArmor", gvisor)
         self.assertEqual(gvisor["LSM"].level, doctor.WARN)
 
+    def test_cpu_cap(self):
+        from silo.config import Config
+        self.assertEqual(self.run_checks(None, None)["cpu cap"].level, doctor.WARN)
+        self.assertIn("runtime.cpus", self.run_checks(None, None)["cpu cap"].fix)
+        capped = Config()
+        capped.runtime.cpus = 4
+        self.assertEqual(self.run_checks(None, None, cfg=capped)["cpu cap"].level, doctor.OK)
+
     def test_exec_lock(self):
         from silo.config import Config
         self.assertEqual(self.run_checks(None, None)["exec lock"].level, doctor.OK)

@@ -99,7 +99,7 @@ class GatewayConfig:
     tools: list[str] = field(default_factory=list)  # empty: any tool, when allow_tools is on
     max_tool_arguments_bytes: int = 32768
     log_content: bool = False
-    api_key_env: str | None = None
+    api_key_env: str | None = None  # variable name only; the token stays in a vault
     allowed_origins: list[str] = field(default_factory=list)  # browser origins, exact match
 
 

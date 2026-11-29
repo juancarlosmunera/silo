@@ -197,17 +197,20 @@ places. Unknown tensor types are refused unless `silo intake --allow-unknown` is
 
 This is a format gate and an integrity record. It does not prove a GGUF is benign: a well-formed
 file can still carry a hostile chat template or trigger a parser bug the check does not foresee.
-`silo intake` shows the size of each file's chat template so that it can be reviewed. That is what the sandbox is
+`silo intake` prints each file's chat template, with control characters escaped, and records its
+SHA-256 in the manifest, so that it can be reviewed. That is what the sandbox is
 for. The default launch check compares size and mtime; `silo up --full-verify` rehashes.
 
 ### The gateway
 
-Described in the README. The properties that matter here:
+Described in [REFERENCE.md](REFERENCE.md#the-gateway). The properties that matter here:
 
 - It never connects anywhere except the UNIX socket, and never interprets model output as a URL,
   path or command. There is nothing in it for the model to redirect.
 - Requests and responses are re-serialised from the parsed form, so the scanner, the audit hash and
-  the recipient all see the same bytes.
+  the recipient all see the same bytes. A response is projected onto a field allowlist first. A
+  field the gateway does not name is removed, and a string removed that way is scanned with the
+  rest. In enforce mode a high-severity removed string withholds the completion.
 - It decides the response content type, so the runtime cannot make a browser render anything.
 - Text from a sandbox, a model file or a model directory is escaped before silo prints it, so
   GGUF metadata, file names and runtime logs cannot drive the operator's terminal.
@@ -265,7 +268,8 @@ Stated plainly, in rough order of importance.
    can be offered and the model can only call what was offered, but the gateway does not judge a
    call's arguments beyond size and the output tripwire.
 4. **Local processes.** The gateway listens on loopback, which every process and user on the
-   machine can reach. Set `api_key_env` if that matters. The model socket itself is reachable only
+   machine can reach. Set `api_key_env` if that matters. The token stays in a vault: the config
+   names the variable and does not hold the token. The model socket itself is reachable only
    by your user.
 5. **GPU passthrough.** A GPU driver is a large, privileged kernel interface handed to the
    sandbox, and `memfd_create` stays allowed for it. With `dri` or `amd`, only the render nodes
