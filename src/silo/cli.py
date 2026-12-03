@@ -516,7 +516,9 @@ def _print_evidence(report: dict, cov) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="silo", description="Defense-in-depth containment for local LLMs.")
+    p = argparse.ArgumentParser(
+        prog="silo",
+        description="Run a local model in a sandbox that has no network and no access to your files.")
     p.add_argument("--config", type=Path, help="path to silo.toml")
     p.add_argument("--version", action="version", version=f"silo {__version__}")
     sub = p.add_subparsers(dest="command", required=True)

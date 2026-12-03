@@ -369,6 +369,7 @@ bin/silo-vm             creates and runs a local VM with no network device
 src/silo/apparmor.py    AppArmor on hosts without SELinux: detection, and the runtime wrapper that sets the profile
 host/                   optional root-level hardening: firewall rules, sysctls, the AppArmor profile
 examples/               annotated configuration, systemd unit
+docs/WHY.md             published incidents with model files, loaders and local servers
 docs/THREAT_MODEL.md    assumptions, controls, residual risk
 docs/VPS.md             deploying on a rented server, step by step
 docs/LOCAL_VM.md        a second kernel on your own machine: silo inside a VM

@@ -1,19 +1,42 @@
 # silo
 
-Run a language model on your own computer, inside a box that cannot reach the internet, your
-files, or other programs. You talk to it through one door, and silo keeps a log of what goes
-through that door.
+Run any GGUF model on your own computer without having to trust where it came from. silo puts the
+model in a box that cannot reach the internet, your files, or other programs. You talk to it
+through one door, and silo keeps a record of what goes through that door.
 
 [![ci](https://github.com/juancarlosmunera/silo/actions/workflows/ci.yml/badge.svg)](https://github.com/juancarlosmunera/silo/actions/workflows/ci.yml)
 [![sandbox](https://github.com/juancarlosmunera/silo/actions/workflows/sandbox.yml/badge.svg)](https://github.com/juancarlosmunera/silo/actions/workflows/sandbox.yml)
 
-A model file is a large download, and the program that loads it is complicated. silo assumes that
-file, and that program, might try to do something you did not ask for. The model can still answer.
-It cannot open a connection, read your keys, or start another program.
+A model file is a large download from someone you have never met, and the program that loads it
+is complicated. silo assumes that file, and that program, might try to do something you did not
+ask for. The model can still answer. It cannot open a connection, read your keys, or start another
+program. None of this is hypothetical. [docs/WHY.md](docs/WHY.md) lists model files that ran
+code when they were opened, and bugs in the programs that load them.
 
 This is early software. It has been tried on Fedora with Podman, running llama.cpp. It lowers
 risk. It is not a guarantee. The exact versions, and what has not been tried, are in the
 [reference](docs/REFERENCE.md).
+
+## What silo is not
+
+silo is not an AI-safety project, and it is not a rule about what you may run. It is a tool you
+run on your own computer, for your own reasons.
+
+- **Not a filter.** silo has no opinion about which model you run, what you ask it, or what it
+  answers. It does look for text that tries to borrow your network or your hands, such as a
+  download piped into a shell, or a picture link that a chat program would fetch on its own. It
+  does not look at topics. Unless you choose otherwise, it only writes those down.
+- **Not a service.** There is no account, no telemetry and no update check. Three commands reach
+  outside your computer, and each one is something you ask for. `silo pull` downloads the two
+  container images. `silo doctor --sealed` and `silo probe --baseline` try to reach public
+  addresses, to show whether they can.
+- **Not a diary.** The record holds sizes, hashes and alerts. What you typed is written down only
+  if you turn that on. So is the full answer. An alert keeps the piece of the answer that set it
+  off, up to 200 characters. The record stays on your disk.
+- **Not a lock on the model.** The weights are yours. silo protects your computer from the model
+  file. It does not protect the model from you.
+- **Not a sandbox for agents.** If you let the model call tools, the program that carries out
+  those calls runs outside the box. Tool calling stays off unless you turn it on.
 
 ## What you are setting up
 
@@ -185,6 +208,7 @@ The full list is [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
 
 | | |
 |---|---|
+| [docs/WHY.md](docs/WHY.md) | What has already gone wrong with model files, loaders and local servers. |
 | [docs/REFERENCE.md](docs/REFERENCE.md) | Controls, probe results, every setting, the gateway, the code map. |
 | [docs/CLIENTS.md](docs/CLIENTS.md) | Point a chat program at silo. |
 | [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) | What silo assumes, and what is still left. |
