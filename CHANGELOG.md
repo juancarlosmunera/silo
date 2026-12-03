@@ -42,6 +42,9 @@
   except the directories podman and silo write, and a limited set of socket families.
 - [docs/CLIENTS.md](docs/CLIENTS.md) is how to point a chat client at the gateway without handing the
   model's text a network.
+- A unit test reads silo's source and fails when it gains a way to reach outside the machine. Today
+  that is `silo pull`, `silo doctor --sealed` and `silo probe --baseline`, and nothing else: no
+  telemetry and no update check.
 
 ## 0.1.0
 
