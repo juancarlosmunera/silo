@@ -4,6 +4,11 @@
 
 The model is adversarial and the runtime will be compromised.
 
+The adversary is a person: whoever published or altered the file, or wrote text that reaches the
+model. Nothing here depends on a model having intentions. "Adversarial" means that the file, and
+everything it can make the runtime do, is assumed to be under that person's control. Published
+cases are in [WHY.md](WHY.md).
+
 silo does not try to decide whether a set of weights is safe. It assumes the worst case that
 weights, a chat template or a crafted model file can produce: arbitrary native code running as the
 runtime's user inside the container, with a goal of its own. Every control is designed to hold in

@@ -900,9 +900,11 @@ def images(cfg: Config) -> list[dict]:
     return [image_info(image) for image in dict.fromkeys([cfg.runtime.image, cfg.runtime.probe_image])]
 
 
-def pull(cfg: Config) -> list[dict]:
+def pull(cfg: Config, only: list[str] | None = None) -> list[dict]:
+    """podman pull the runtime and probe images, or those of the two that `only` names."""
     for image in dict.fromkeys([cfg.runtime.image, cfg.runtime.probe_image]):
-        subprocess.run(["podman", "pull", image], check=True)
+        if only is None or image in only:
+            subprocess.run(["podman", "pull", image], check=True)
     return images(cfg)
 
 
