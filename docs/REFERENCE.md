@@ -351,6 +351,12 @@ so it does not cover SELinux: run `silo probe` and `silo probe --baseline` on yo
 when you change anything in `sandbox.py`, `seccomp.py`, `runtime.py`, `connector.py` or
 `execlock.py`.
 
+`tests/test_network_claim.py` reads silo's own source and fails when it gains a way to reach
+outside the machine: a new networking import, a socket that is not `AF_UNIX`, another
+`podman pull`, or a program that fetches. There are three such places today, and each is a command
+you ask for: `silo pull`, `silo doctor --sealed` and `silo probe --baseline`. silo has no telemetry
+and no update check. The test is a tripwire for honest changes, not a proof.
+
 ```
 src/silo/sandbox.py     the podman flags, and the check that refuses to launch without them
 src/silo/seccomp.py     profile hardening, with the reason for every denied syscall
