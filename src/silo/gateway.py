@@ -75,6 +75,32 @@ class Reject(Exception):
         self.status, self.message = status, message
 
 
+# A withheld answer is a refusal, not a gateway error. Clients repeat a request that ends in a 5xx
+# (the OpenAI Python SDK does it twice by default), and here every repeat is a whole generation
+# that ends the same way. They do not repeat a 403.
+WITHHELD_STATUS = 403
+WITHHELD_CODE = "answer_withheld"
+
+
+class Withheld(Reject):
+    """An answer that matched a high-severity rule while gateway.scanner = "enforce"."""
+
+    def __init__(self, findings: list[scanner.Finding]):
+        self.rules = scanner.blocking_rules(findings)
+        super().__init__(WITHHELD_STATUS, withheld_message(self.rules))
+
+
+def withheld_message(rules: list[str]) -> str:
+    """What the person at the client reads. It names the rule and never repeats the text that matched."""
+    named = [f"{rule} ({scanner.DESCRIPTIONS.get(rule, 'no description')})" for rule in rules]
+    listed = named[0] if len(named) == 1 else ", ".join(named[:-1]) + " and " + named[-1]
+    return (f"Answer withheld by silo: it matched the rule{'s' if len(named) != 1 else ''} {listed}. "
+            'The person who runs this silo set it to hold such answers back (gateway.scanner = "enforce"). '
+            "The rules look for text that could act on a computer or a network, not at topics. "
+            'On the machine that runs silo, "silo audit --content" shows the text that matched. '
+            'With gateway.scanner = "monitor", an answer like this is delivered and the match is recorded.')
+
+
 class ClientGone(Exception):
     pass
 
@@ -437,11 +463,17 @@ def _make_handler(gw: Gateway):
             gw.audit.write(entry)
             if entry.get("findings"):
                 rules = ", ".join(sorted({f"{f['rule']}({f['severity']})" for f in entry["findings"]}))
-                print(f"silo[{gw.cfg.name}] ALERT request {entry.get('id', '-')}: {rules}",
+                outcome = ", answer withheld" if entry.get("withheld") else ""
+                print(f"silo[{gw.cfg.name}] ALERT request {entry.get('id', '-')}: {rules}{outcome}",
                       file=sys.stderr, flush=True)
 
-        def _fail(self, status: int, message: str, entry: dict) -> None:
+        def _fail(self, status: int, message: str, entry: dict, withheld: list[str] | None = None) -> None:
             error = {"error": {"message": message, "type": "silo_gateway"}}
+            if withheld:
+                # The client gets the explanation. The log gets the rules, as a key and in a few words.
+                error["error"].update(code=WITHHELD_CODE, rules=withheld)
+                entry["withheld"] = withheld
+                message = "answer withheld: " + ", ".join(withheld)
             if self._started:  # headers already sent (live stream): record it, tell the client in-band
                 entry.update(error=message)
                 self._audit(entry)
@@ -488,7 +520,7 @@ def _make_handler(gw: Gateway):
                 calls = toolpolicy.CallChecker(callable_, cfg.max_tool_arguments_bytes, max_calls)
                 self._proxy(method, path, body, stream, calls, entry)
             except (Reject, toolpolicy.ToolPolicyError) as reject:
-                self._fail(reject.status, reject.message, entry)
+                self._fail(reject.status, reject.message, entry, getattr(reject, "rules", None))
             except ClientGone:
                 entry.update(status=499, error="client disconnected")
                 self._audit(entry)
@@ -667,7 +699,7 @@ def _make_handler(gw: Gateway):
                 raise Reject(502, "model emitted tool calls while gateway.allow_tools = false")
             calls.check(payload)
             if cfg.scanner == "enforce" and scanner.blocking(findings):
-                raise Reject(502, "completion blocked by silo output policy")
+                raise Withheld(findings)
             entry["status"] = status
             self._audit(entry)  # the record exists before the client can act on the output
             self._send(status, JSON_TYPE, out)
@@ -740,7 +772,7 @@ def _make_handler(gw: Gateway):
                                     extra.append(finding)
                                     new.append(finding)
                             if hold and scanner.blocking(new):
-                                raise Reject(502, "completion blocked by silo output policy")
+                                raise Withheld(new)
                         emit(b"data: " + out + b"\n\n")
             finally:
                 if removed:

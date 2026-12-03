@@ -336,6 +336,9 @@ def read_audit(path: Path) -> list[dict]:
 
 
 def _withheld(entry: dict) -> bool:
+    """An answer the scanner kept back. Lines written before the `withheld` key say it in words."""
+    if entry.get("withheld"):
+        return True
     return "blocked by silo output policy" in str(entry.get("rejected") or entry.get("error") or "")
 
 

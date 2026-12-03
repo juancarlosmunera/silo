@@ -34,6 +34,7 @@ exec_lock = true
 listen = "127.0.0.1"
 port = 8088
 # High-severity completions are withheld. Streams are delivered only once they finish clean.
+# The client gets HTTP 403 and a message that names the rule.
 scanner = "enforce"
 allow_tools = false
 max_tool_arguments_bytes = 32768

@@ -27,6 +27,11 @@
   few megabytes instead of on every request.
 - The README is the short guide. Controls, measurements, settings and the code map are in
   [docs/REFERENCE.md](docs/REFERENCE.md).
+- A withheld answer explains itself. With `gateway.scanner = "enforce"`, the client gets HTTP 403
+  (it was 502) with `error.code` `answer_withheld`, the rules that matched, and a message that names
+  them and says whose setting this is. Clients repeated the 502: the OpenAI Python SDK asked the
+  model three times for one withheld answer. The audit line lists the rules under `withheld`, and
+  `silo audit --content` prints the text each alert matched.
 - The gateway forwards only the response fields it names. A string in any other field is removed,
   recorded, and in enforce mode can withhold the completion. Every string that is forwarded is scanned.
 - `silo intake` prints a model's chat template, escaped, and records the template's SHA-256 in the manifest.

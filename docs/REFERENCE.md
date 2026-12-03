@@ -203,7 +203,7 @@ there. The `silo` command and `bin/silo` do not look in the current directory.
 | `silo status`, `silo logs [-f]` | Shows state, prints runtime logs with control characters escaped. |
 | `silo down` | Stops and cleans up, then checks that nothing of the sandbox is left running. |
 | `silo evidence [--json]` | Shows what was tested, under which conditions, whether that still holds, and what the audit log shows per launch. |
-| `silo audit [--all] [--content]` | Prints alerts, exec refusals, rejected requests and responses that had fields removed. Prompts and completions stay hidden unless `--content`. `--all` shows every record, still without that text. |
+| `silo audit [--all] [--content]` | Prints alerts, exec refusals, rejected requests and responses that had fields removed. Prompts, completions and the text an alert matched stay hidden unless `--content`. `--all` shows every record, still without that text. |
 | `silo seccomp [--out FILE]` | Shows what silo removes from the stock seccomp profile, or writes the hardened profile. |
 | `silo nft [--sealed]` | Prints a host firewall rule that drops all traffic from the sandbox user. `--sealed` prints one that stops the whole machine from sending anything but SSH replies. See [host/](../host/README.md). |
 
@@ -238,7 +238,7 @@ asks for once a model already runs.
 | `runtime.startup_timeout` | `600` | Seconds to wait for the model to become healthy. |
 | `runtime.seccomp_base` | `/usr/share/containers/seccomp.json` | The distribution profile silo tightens. A wrong path is a missing control. |
 | `gateway.listen`, `gateway.port` | `127.0.0.1`, `8088` | A non-loopback address is refused unless `api_key_env` is set. |
-| `gateway.scanner` | `"monitor"` | `"off"`, `"monitor"` (log and alert) or `"enforce"` (withhold high-severity completions). The patterns are fixed in `scanner.py`. There is no rule file. |
+| `gateway.scanner` | `"monitor"` | `"off"`, `"monitor"` (log and alert) or `"enforce"` (withhold high-severity completions: the client gets HTTP 403 with `error.code` `answer_withheld`). The patterns are fixed in `scanner.py`. There is no rule file. |
 | `gateway.allow_tools` | `false` | Tool calling. When on, whatever executes the calls is outside the silo. |
 | `gateway.tools` | `[]` | With tool calling on: the only tool names a request may offer. Empty means any. |
 | `gateway.max_tool_arguments_bytes` | `32768` | Cap on the arguments of each tool call the model makes. |
@@ -290,6 +290,12 @@ with a deny-all content security policy. llama-server is started with its own we
   fetch on its own, raw terminal escape sequences, sandbox-weakening flags, hidden Unicode,
   credential paths. `monitor` logs and alerts. `enforce` withholds high-severity completions, and
   holds streams until they finish clean so that a blocked one is never partly delivered.
+  A withheld answer is answered with HTTP 403 and one JSON error: `code` is `answer_withheld`,
+  `rules` lists the rules that matched, and the message names them and says that this is the
+  setting of whoever runs the silo. The text that matched is not repeated to the client. It is in
+  the audit log, and `silo audit --content` prints it. The status is a refusal and not a gateway
+  error because clients repeat a 5xx: the OpenAI Python SDK asked the model three times for one
+  withheld answer.
 - **Limits.** Size caps both ways, one total deadline per request, bounded concurrency.
 - **Audit log.** One JSON line per request in `~/.local/state/silo/audit/`, mode 0600: hashes of
   what was sent and delivered, findings, tool-call names, and the launch the request was served by.
