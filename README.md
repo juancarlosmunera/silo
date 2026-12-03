@@ -26,10 +26,11 @@ run on your own computer, for your own reasons.
   answers. It does look for text that tries to borrow your network or your hands, such as a
   download piped into a shell, or a picture link that a chat program would fetch on its own. It
   does not look at topics. Unless you choose otherwise, it only writes those down.
-- **Not a service.** There is no account, no telemetry and no update check. Three commands reach
-  outside your computer, and each one is something you ask for. `silo pull` downloads the two
-  container images. `silo doctor --sealed` and `silo probe --baseline` try to reach public
-  addresses, to show whether they can.
+- **Not a service.** There is no account, no telemetry and no update check. Four commands reach
+  outside your computer, and each one is something you ask for. `silo setup` downloads the two
+  container images if they are not here yet, and `silo pull` downloads them whether or not they
+  are. `silo doctor --sealed` and `silo probe --baseline` try to reach public addresses, to show
+  whether they can.
 - **Not a diary.** The record holds sizes, hashes and alerts. What you typed is written down only
   if you turn that on. So is the full answer. An alert keeps the piece of the answer that set it
   off, up to 200 characters. The record stays on your disk.
@@ -105,39 +106,31 @@ curl -L -o ~/models/smollm2/SmolLM2-135M-Instruct-Q8_0.gguf \
 
 Keep each model in its own folder. That folder should hold model files and nothing else.
 
-**2. Write a config.** silo reads `~/.config/silo/silo.toml`. It never reads a config sitting next
-to the model.
+**2. Set it up.**
 
 ```sh
-mkdir -p ~/.config/silo
-cp examples/silo.example.toml ~/.config/silo/silo.toml
+silo setup ~/models/smollm2/SmolLM2-135M-Instruct-Q8_0.gguf
 ```
 
-Then set the two lines that point at the file you downloaded:
+This does five things, in order, and stops at the first one that fails:
 
-```toml
-[model]
-dir = "~/models/smollm2"
-file = "SmolLM2-135M-Instruct-Q8_0.gguf"
-```
+1. It writes `~/.config/silo/silo.toml`, pointing at the model. It never changes a config that is
+   already there, and silo never reads a config sitting next to the model.
+2. It checks this computer. Anything that would stop silo is shown with what to do about it.
+   Suggestions to make it stricter are listed in one line, for later.
+3. It downloads the two container images silo runs, if they are not here yet.
+4. It records a fingerprint of each file in the model folder. `silo up` checks the folder against
+   it before every start.
+5. It tries to break out of the box, the way a hostile model file would, and says in plain words
+   what held.
 
-The example file explains every other setting. The stricter starting point, once this one works,
-is `examples/silo.strict.toml`.
+If a step fails, fix what it shows and run the same command again. The setup leaves the model
+stopped. If a probe failed, `silo up` will not start. If the computer or the settings change later,
+`silo up` and `silo doctor` tell you to run `silo probe` again. The same steps one at a time are `silo doctor`, `silo pull`, `silo intake` and
+`silo probe` ([reference](docs/REFERENCE.md#commands)). Once this works,
+[examples/silo.strict.toml](examples/silo.strict.toml) is the stricter starting point.
 
-**3. Check the computer, the model, and the box.**
-
-```sh
-silo doctor     # what this computer provides, and what could be tighter
-silo pull       # download the two container images silo runs
-silo intake     # check the model folder and record a fingerprint of each file
-silo probe      # try to break out of the box, and show what was stopped
-```
-
-`silo probe` is done when the summary says `FAIL=0`. It keeps the result, with the exact versions
-and settings it was measured under. If a probe fails, `silo up` will not start. If the host or the
-settings change, `silo up` and `silo doctor` tell you to probe again.
-
-**4. Start it.**
+**3. Start it.**
 
 ```sh
 silo up
@@ -146,7 +139,7 @@ silo up
 When it is ready it prints `gateway on http://127.0.0.1:8088/v1`. Leave that terminal open.
 Ctrl-C stops everything.
 
-**5. Ask it something.**
+**4. Ask it something.**
 
 ```sh
 curl -s http://127.0.0.1:8088/v1/chat/completions -H 'Content-Type: application/json' \

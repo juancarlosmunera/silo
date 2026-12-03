@@ -328,12 +328,17 @@ def default_config_path() -> Path:
     return config_root() / "silo.toml"
 
 
-def load(path: Path | None = None) -> Config:
+def config_path(path: Path | None = None) -> tuple[Path, bool]:
+    """The file silo reads: --config, else $SILO_CONFIG, else the default. And whether it was named."""
     explicit = path or (Path(os.environ["SILO_CONFIG"]) if os.environ.get("SILO_CONFIG") else None)
-    candidate = explicit or default_config_path()
+    return explicit or default_config_path(), explicit is not None
+
+
+def load(path: Path | None = None) -> Config:
+    candidate, explicit = config_path(path)
     if not candidate.is_file():
         if explicit:
-            raise ConfigError(f"config file not found: {explicit}")
+            raise ConfigError(f"config file not found: {candidate}")
         return validate(Config())
     try:
         with candidate.open("rb") as fh:
@@ -355,3 +360,59 @@ def load(path: Path | None = None) -> Config:
         source=candidate.resolve(),
     )
     return validate(cfg)
+
+
+# --------------------------------------------------------------------------- a new config (silo setup)
+
+NEW_CONFIG = """\
+# Written by silo setup. silo reads this file, and never a config that sits next to a model.
+# Everything not set here has a default. examples/silo.example.toml in silo's repository explains
+# each setting, and examples/silo.strict.toml is the stricter posture that silo doctor suggests.
+
+[silo]
+# Names the container (silo-<name>), the model's fingerprint record and the audit log.
+name = {name}
+
+[model]
+# A folder that holds only model files. silo mounts it read-only into the box.
+dir = {dir}
+file = {file}
+"""
+
+
+def name_for(path: Path) -> str:
+    """The name `silo setup` gives a new config: "default" for the default file, else from the file's name.
+
+    Two configs with the same name would share a container, a fingerprint record and an audit log.
+    """
+    if path.expanduser().resolve() == default_config_path().expanduser().resolve():
+        return "default"
+    name = re.sub(r"[^a-z0-9_.-]+", "-", path.stem.lower())
+    name = re.sub(r"^[^a-z0-9]+", "", name)[:63]
+    return name or "model"
+
+
+def toml_string(value: str) -> str:
+    """A TOML basic string that reads back as value."""
+    out = []
+    for ch in value:
+        if ch in '"\\':
+            out.append("\\" + ch)
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            out.append(f"\\u{ord(ch):04x}")
+        else:
+            out.append(ch)
+    return '"' + "".join(out) + '"'
+
+
+def write_new(path: Path, cfg: Config) -> None:
+    """Create a config with cfg's name and model. An existing file, or a link, is never replaced."""
+    dir_, file_ = str(cfg.model.dir), str(cfg.model.file)
+    text = NEW_CONFIG.format(name=toml_string(cfg.name), dir=toml_string(dir_), file=toml_string(file_))
+    if tomllib.loads(text) != {"silo": {"name": cfg.name}, "model": {"dir": dir_, "file": file_}}:
+        raise ConfigError("the new config would not read back as written; nothing was written")
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # O_EXCL: fails if anything is there already, a symbolic link included, even one that points nowhere.
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(text)

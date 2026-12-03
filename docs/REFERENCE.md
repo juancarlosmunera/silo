@@ -208,6 +208,7 @@ there. The `silo` command and `bin/silo` do not look in the current directory.
 
 | Command | What it does |
 |---|---|
+| `silo setup MODEL.gguf [--allow-unknown]` | First run. Writes a config for the model (`~/.config/silo/silo.toml`, or the `--config` path, mode 0600), then checks the computer, downloads the images that are not here, records the model folder's fingerprint and runs the escape probes, stopping at the first step that fails. It refuses a folder that holds anything but model files, and a symbolic link. It never changes an existing config, never downloads an image that is here, and checks a folder recorded before against that record instead of recording it again. It does not start the model. A config at a path other than the default gets its `[silo] name` from the file's name. |
 | `silo doctor [--sealed]` | Checks the host (Podman, SELinux, cgroups, kernel settings) and your configuration, and lists what could be stricter. `--sealed` also proves that the host itself cannot reach the network. |
 | `silo pull [--update TAG]` | Pulls the runtime and probe images and prints how to pin them. `--update TAG` pulls that tag, runs the escape probes, and prints the new image ID. A tag that `silo up` already uses is pointed back at the previous image. silo never pulls at launch. |
 | `silo images` | Shows the local images and how to pin them, without touching the network. |
@@ -369,9 +370,9 @@ when you change anything in `sandbox.py`, `seccomp.py`, `runtime.py`, `connector
 
 `tests/test_network_claim.py` reads silo's own source and fails when it gains a way to reach
 outside the machine: a new networking import, a socket that is not `AF_UNIX`, another
-`podman pull`, or a program that fetches. There are three such places today, and each is a command
-you ask for: `silo pull`, `silo doctor --sealed` and `silo probe --baseline`. silo has no telemetry
-and no update check. The test is a tripwire for honest changes, not a proof.
+`podman pull`, or a program that fetches. Four commands reach outside today, and each is one you
+ask for: `silo setup` (only for an image that is not here yet), `silo pull`, `silo doctor --sealed`
+and `silo probe --baseline`. silo has no telemetry and no update check. The test is a tripwire for honest changes, not a proof.
 
 ```
 src/silo/sandbox.py     the podman flags, and the check that refuses to launch without them

@@ -52,8 +52,13 @@
 - [docs/CLIENTS.md](docs/CLIENTS.md) is how to point a chat client at the gateway without handing the
   model's text a network.
 - A unit test reads silo's source and fails when it gains a way to reach outside the machine. Today
-  that is `silo pull`, `silo doctor --sealed` and `silo probe --baseline`, and nothing else: no
-  telemetry and no update check.
+  that is `silo setup` (for an image that is not here yet), `silo pull`, `silo doctor --sealed` and
+  `silo probe --baseline`, and nothing else: no telemetry and no update check.
+- `silo setup MODEL.gguf` is the first run in one command. It writes a config for the model, then
+  checks the computer, downloads the images that are not here, records the model folder's
+  fingerprint and runs the escape probes, stopping at the first step that fails. It refuses a
+  folder that holds anything but model files, and says how to move the model into one of its own.
+  It never changes an existing config, and it does not start the model: `silo up` still never pulls.
 
 ## 0.1.0
 

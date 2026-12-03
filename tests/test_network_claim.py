@@ -1,6 +1,7 @@
 """silo's own code reaches outside the machine in three places, and each is a command you ask for.
 
-  * `silo pull` (and `silo pull --update`) has Podman download the container images;
+  * `silo pull` (and `silo pull --update`) has Podman download the container images, and so does
+    `silo setup` for an image that is not here yet;
   * `silo doctor --sealed` sends connection attempts to public addresses, to prove they fail;
   * `silo probe --baseline` runs the probes in a stock container, which has a network and uses it.
 
@@ -193,6 +194,14 @@ class NetworkClaimTests(unittest.TestCase):
         pulls = {(name, site) for name, tree in self.modules.items()
                  for site, words in _argv_lists(tree) if words[:2] == ["podman", "pull"]}
         self.assertEqual(pulls, {("runtime.py", "pull"), ("runtime.py", "pull_update")})
+
+    def test_image_downloads_are_started_by_the_pull_and_setup_commands_only(self):
+        users = {(name, _enclosing(tree)[id(node)], node.attr) for name, tree in self.modules.items()
+                 for node in ast.walk(tree)
+                 if isinstance(node, ast.Attribute) and node.attr in ("pull", "pull_update")
+                 and isinstance(node.value, ast.Name) and node.value.id == "runtime"}
+        self.assertEqual(users, {("cli.py", "cmd_pull", "pull"), ("cli.py", "cmd_pull_update", "pull_update"),
+                                 ("cli.py", "_setup_images", "pull")})
 
     def test_every_podman_run_forbids_pulling(self):
         runs = [(name, site, words) for name, tree in self.modules.items()

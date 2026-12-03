@@ -5,13 +5,15 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
 from pathlib import Path
 
 from silo import __version__, doctor, evidence, gateway, hostrules, intake, runtime, seccomp
-from silo.config import Config, ConfigError, default_config_path, load
+from silo.config import (Config, ConfigError, ModelConfig, config_path, default_config_path, load, name_for, toml_string,
+                         validate, write_new)
 from silo.sandbox import HardeningError
 from silo.util import safe_text
 
@@ -51,12 +53,16 @@ def cmd_doctor(cfg: Config, args) -> int:
     if not any(check.name == "podman" for check in checks):  # no podman, nothing to have measured
         checks.append(doctor.evidence_check(runtime.probe_coverage(cfg, runtime.conditions(cfg))))
     for check in checks:
-        mark = {"ok": "✓", "warn": "!", "bad": "✗"}[check.level]
-        print(f" {_c(mark, STATUS_COLORS[check.level])} {check.name:<38} {check.detail}")
-        if check.fix:
-            print(f"   {'':<38} {_c('→ ' + check.fix, '90')}")
+        _print_check(check)
         worst = max(worst, {"ok": 0, "warn": 1, "bad": 2}[check.level])
     return 1 if worst == 2 else 0
+
+
+def _print_check(check: doctor.Check) -> None:
+    mark = {"ok": "✓", "warn": "!", "bad": "✗"}[check.level]
+    print(f" {_c(mark, STATUS_COLORS[check.level])} {check.name:<38} {check.detail}")
+    if check.fix:
+        print(f"   {'':<38} {_c('→ ' + check.fix, '90')}")
 
 
 def cmd_seccomp(cfg: Config, args) -> int:
@@ -116,16 +122,23 @@ def cmd_nft(cfg: Config, args) -> int:
 
 
 def cmd_intake(cfg: Config, args) -> int:
+    return _intake(cfg, allow_unknown=args.allow_unknown, templates=True)
+
+
+def _intake(cfg: Config, allow_unknown: bool, templates: bool) -> int:
     root, _ = cfg.require_model()
     if not root.is_dir():
         raise ConfigError(f"model.dir does not exist: {root}")
-    verdicts = intake.scan(root, allow_unknown=args.allow_unknown)
+    verdicts = intake.scan(root, allow_unknown=allow_unknown)
     rejected = [v for v in verdicts if not v.ok]
     for v in verdicts:
         mark = _c("✓", "32") if v.ok else _c("✗", "31")
         print(f" {mark} {safe_text(v.path):<60} {v.kind:<12} {v.reason}")
         if v.chat_template_sha256:
             print(f"   chat template sha256 {v.chat_template_sha256}")
+            if not templates:
+                print(f"   ({len(v.chat_template or '')} characters; `silo intake` prints it)")
+                continue
             shown = safe_text(v.chat_template or "")
             if len(shown) > _TEMPLATE_SHOW:
                 shown = (shown[:_TEMPLATE_SHOW]
@@ -383,6 +396,10 @@ def cmd_pull_update(cfg: Config, ref: str) -> int:
 def cmd_probe(cfg: Config, args) -> int:
     if not args.json:
         _announce(cfg)
+    return _probe(cfg, args)
+
+
+def _probe(cfg: Config, args) -> int:
     if args.baseline:  # the one probe run that uses a network: say so before it does
         _note(f"silo[{cfg.name}] --baseline: an ordinary container has a network. The probes in it look up "
               "example.com and connect to 1.1.1.1, to show that they can")
@@ -418,6 +435,226 @@ def _claim_mark(verdict: str) -> str:
     color = {"PASS": "32", "CURRENT": "32", "FAIL": "31", "FAILED": "31", "WARN": "33", "CHANGED": "33",
              "NONE": "33"}.get(verdict, "90")
     return _c(f"{verdict:<10}", color)
+
+
+# ------------------------------------------------------------------------------------------- setup
+
+SETUP_STEPS = ("the config", "this computer", "the container images", "the model folder", "the escape probes")
+SETUP_LATER = {"model image", "probe image", "model manifest"}  # doctor checks that later steps take care of
+
+
+def cmd_setup(_cfg, args) -> int:
+    """First run: write a config for one model file, then run the checks `silo up` relies on, in order.
+
+    It stops at the first step that fails, and can be run again: an existing config is never
+    changed, images that are here are not downloaded again, and a model folder that was recorded
+    before is checked against that record instead of being recorded again. It does not start the
+    model, so `silo up` still never pulls.
+    """
+    target, _named = config_path(args.config)
+    model = _setup_model_path(args.model)
+    folder, file = model.parent, model.name
+    if not _setup_folder_ok(args, folder, file):
+        return 1
+
+    _setup_step(1)
+    cfg = _setup_config(args, target, folder, file)
+    if cfg is None:
+        return 1
+
+    _setup_step(2)
+    checks = [check for check in doctor.run_checks(cfg) if check.name not in SETUP_LATER]
+    for check in checks:
+        if check.level == doctor.BAD:
+            _print_check(check)
+    passed = sum(check.level == doctor.OK for check in checks)
+    print(f" {_c('✓', '32')} {passed} check{'s' if passed != 1 else ''} passed")
+    later = _suggestions([check for check in checks if check.level == doctor.WARN])
+    if later:
+        print(f" {_c('!', '33')} for later, to make it stricter: {later}. `silo {_config_words(args)}doctor` says "
+              "what to change")
+    if any(check.level == doctor.BAD for check in checks):
+        return _setup_stopped(args, 2)
+
+    _setup_step(3)
+    _setup_images(cfg)
+
+    _setup_step(4)
+    if not _setup_model(cfg, args):
+        return _setup_stopped(args, 4)
+
+    _setup_step(5)
+    if _probe(cfg, argparse.Namespace(baseline=False, json=False, quiet=True)):
+        return _setup_stopped(args, 5)
+
+    up = "silo up" if args.config is None else f"silo --config {shlex.quote(str(args.config))} up"
+    host, port = cfg.gateway.listen, cfg.gateway.port
+    print(f"\n{_c('Ready.', '32')} Start it with:\n\n    {up}\n")
+    print(f"It is ready when it prints `gateway on http://{f'[{host}]' if ':' in host else host}:{port}/v1`. "
+          "Leave that terminal open. Ctrl-C stops it.")
+    return 0
+
+
+def _suggestions(checks: list[doctor.Check]) -> str:
+    """Warnings in one line: their names, with the host's kernel settings counted together."""
+    names = [check.name for check in checks if not check.name.startswith("sysctl ")]
+    sysctls = len(checks) - len(names)
+    if sysctls:
+        names.append(f"{sysctls} kernel setting{'s' if sysctls != 1 else ''} (sysctl)")
+    return ", ".join(names)
+
+
+def _config_words(args) -> str:
+    return f"--config {_shell_path(Path(args.config))} " if args.config is not None else ""
+
+
+def _setup_step(n: int) -> None:
+    print(f"\n{_c(f'[{n}/{len(SETUP_STEPS)}]', '1')} {SETUP_STEPS[n - 1].capitalize()}")
+
+
+def _shell_path(path: Path) -> str:
+    """A path to paste into a shell: quoted, with the home folder as an unquoted ~ so that it still expands."""
+    text = str(path)
+    home = str(Path.home())
+    if text == "~" or text.startswith("~/"):
+        return "~/" + shlex.quote(text[2:]) if len(text) > 2 else "~"
+    if text.startswith(home + "/"):
+        return "~/" + shlex.quote(text[len(home) + 1:])
+    return shlex.quote(text)
+
+
+def _setup_again(args, model: Path | None = None) -> str:
+    config = ["--config", _shell_path(Path(args.config))] if args.config is not None else []
+    flags = ["--allow-unknown"] if args.allow_unknown else []
+    return " ".join(["silo", *config, "setup", *flags, _shell_path(model or Path(args.model))])
+
+
+def _setup_stopped(args, n: int) -> int:
+    print(f"\nsilo setup stopped at step {n} of {len(SETUP_STEPS)} ({SETUP_STEPS[n - 1]}). Fix what is shown "
+          f"above, then run it again:\n\n    {_setup_again(args)}\n")
+    print("The steps that passed are quick the second time.")
+    return 1
+
+
+def _setup_model_path(raw: str) -> Path:
+    """The model file, with its folder resolved. Refused: links, folders, other formats, unprintable names."""
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise ConfigError("the model path contains a control character; rename the file or its folder")
+    try:
+        raw.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ConfigError("the model path is not valid UTF-8, so it cannot be written into a config; "
+                          "rename the file or its folder") from None
+    given = Path(os.path.expanduser(raw))
+    if given.is_symlink():
+        raise ConfigError(f"{safe_text(raw)} is a symbolic link. silo mounts real files only: copy the file it "
+                          "points to into a folder of its own (cp -L), and run silo setup on the copy")
+    if not given.exists():
+        raise ConfigError(f"{safe_text(raw)}: no such file")
+    if not given.is_file():
+        raise ConfigError(f"{safe_text(raw)} is not a file. Give the path of the .gguf file")
+    if given.suffix.lower() != ".gguf":
+        raise ConfigError(f"{safe_text(given.name)}: silo setup takes a .gguf file, the format llama.cpp runs")
+    return given.parent.resolve() / given.name
+
+
+def _setup_folder_ok(args, folder: Path, file: str) -> bool:
+    """Before anything is written: the folder must hold model files only, and the file must pass the check."""
+    problem, listed = None, []
+    try:
+        validate(Config(model=ModelConfig(dir=folder, file=file)))
+    except ConfigError as exc:
+        problem = str(exc)
+    else:
+        verdicts = intake.scan(folder, allow_unknown=args.allow_unknown)
+        mine = next((v for v in verdicts if v.path == file), None)
+        if mine is not None and not mine.ok:
+            print(f" {_c('✗', '31')} {safe_text(file)}: {mine.reason}")
+            print("\nThis file did not pass the model check, so nothing was written.")
+            if mine.kind == "unknown":
+                print("If you trust its source, --allow-unknown accepts it (code, pickles and links stay refused).")
+            return False
+        listed = [v for v in verdicts if not v.ok]
+        if listed:
+            problem = (f"{folder} holds other files as well ({len(listed)} that silo would refuse), "
+                       "and silo mounts the whole folder into the box")
+    if problem is None:
+        return True
+    print(f" {_c('✗', '31')} {safe_text(problem)}")
+    for v in listed[:5]:
+        print(f"     {safe_text(v.path):<40} {v.kind:<10} {v.reason}")
+    if len(listed) > 5:
+        print(f"     and {len(listed) - 5} more")
+    home = Path.home().resolve()
+    new = Path.home() / "models" / Path(file).stem
+    print("\nNothing was written. Put the model in a folder of its own, then run setup there:\n")
+    print(f"    mkdir -p {_shell_path(new)}")
+    print(f"    mv {_shell_path(folder / file)} {_shell_path(new)}/")
+    print(f"    {_setup_again(args, new / file)}\n")
+    if folder == home or home.is_relative_to(folder):
+        print("silo never mounts your home folder or a folder above it.")
+    return False
+
+
+def _setup_config(args, target: Path, folder: Path, file: str) -> Config | None:
+    """A new config for this model, or the existing one if it already names this model. Never a change."""
+    if target.exists() or target.is_symlink():
+        if not target.is_file():
+            raise ConfigError(f"{target} exists and is not a file")
+        cfg = load(target)
+        if cfg.model.dir == folder and cfg.model.file == file:
+            print(f" {_c('✓', '32')} {target} already names this model. It is left as it is.")
+            return cfg
+        named = (f"names {cfg.model.dir / cfg.model.file}" if cfg.model.dir is not None and cfg.model.file
+                 else "does not name a model")
+        print(f" {_c('✗', '31')} {target} already exists and {safe_text(named)}.")
+        print("\nsilo setup never changes a config. To use this model instead, set [model] in that file:\n")
+        print(f"    [model]\n    dir = {toml_string(str(folder))}\n    file = {toml_string(file)}\n")
+        other = _shell_path(default_config_path().parent / f"{Path(file).stem.lower()}.toml")
+        print(f"To keep both, give this one a config of its own:\n\n    silo --config {other} setup "
+              f"{_shell_path(Path(args.model))}\n")
+        return None
+    cfg = validate(Config(name=name_for(target), model=ModelConfig(dir=folder, file=file)))
+    write_new(target, cfg)
+    cfg = load(target)  # what every other command will read
+    print(f" {_c('✓', '32')} wrote {target} (silo[{cfg.name}], readable by you only)")
+    print(f"   model: {safe_text(str(cfg.model.dir / cfg.model.file))}")
+    return cfg
+
+
+def _setup_images(cfg: Config) -> None:
+    """Download the images that are not here. The one step of setup that uses the network."""
+    missing = [info["image"] for info in runtime.images(cfg) if not info["present"]]
+    for image in dict.fromkeys([cfg.runtime.image, cfg.runtime.probe_image]):
+        if image not in missing:
+            print(f" {_c('✓', '32')} {image} is already here. `silo pull` updates it.")
+    if not missing:
+        return
+    _note(f"silo[{cfg.name}] downloading {len(missing)} container image(s) with podman pull. This is the one step "
+          "of setup that uses the network")
+    runtime.pull(cfg, only=missing)
+    for image in missing:
+        print(f" {_c('✓', '32')} {image} downloaded")
+
+
+def _setup_model(cfg: Config, args) -> bool:
+    """Record the model folder's fingerprint, or check it against the one recorded before."""
+    root = cfg.model.dir
+    try:
+        recorded = json.loads(cfg.manifest_path.read_text())
+    except (OSError, ValueError):
+        recorded = None
+    if not isinstance(recorded, dict) or recorded.get("root") != str(root):
+        return _intake(cfg, allow_unknown=args.allow_unknown, templates=False) == 0
+    problems = intake.verify(root, cfg.manifest_path)
+    for problem in problems:
+        print(f" {_c('✗', '31')} {safe_text(problem)}")
+    if problems:
+        print(f"\nThe folder has changed since its fingerprint was recorded ({recorded.get('created')}). If you "
+              f"changed it yourself, record it again with `silo {_config_words(args)}intake`, then run setup again.")
+        return False
+    print(f" {_c('✓', '32')} {root} matches the fingerprint recorded {recorded.get('created')}")
+    return True
 
 
 def cmd_evidence(cfg: Config, args) -> int:
@@ -529,6 +766,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--version", action="version", version=f"silo {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
 
+    s = sub.add_parser("setup", help="first run: write a config for MODEL.gguf, then check this computer, get the "
+                                     "images, record the model's fingerprint and run the escape probes")
+    s.add_argument("model", metavar="MODEL.gguf", help="the model file, in a folder that holds model files only")
+    s.add_argument("--allow-unknown", action="store_true", help="as for `silo intake`")
     s = sub.add_parser("doctor", help="check host and configuration posture")
     s.add_argument("--sealed", action="store_true",
                    help="also verify that this host itself cannot reach the network (for a dedicated machine "
@@ -577,7 +818,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 COMMANDS = {
-    "doctor": cmd_doctor, "seccomp": cmd_seccomp, "nft": cmd_nft, "intake": cmd_intake, "verify": cmd_verify,
+    "setup": cmd_setup, "doctor": cmd_doctor, "seccomp": cmd_seccomp, "nft": cmd_nft, "intake": cmd_intake, "verify": cmd_verify,
     "up": cmd_up, "gateway": cmd_gateway, "down": cmd_down, "status": cmd_status, "logs": cmd_logs,
     "pull": cmd_pull, "images": cmd_images, "probe": cmd_probe, "audit": cmd_audit, "evidence": cmd_evidence,
 }
@@ -586,7 +827,7 @@ COMMANDS = {
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        cfg = load(args.config)
+        cfg = None if args.command == "setup" else load(args.config)  # setup writes the config the rest read
         return COMMANDS[args.command](cfg, args)
     except runtime.LaunchRefused as exc:  # nothing changes by retrying: a service manager should not
         print(f"silo: {exc}", file=sys.stderr)
