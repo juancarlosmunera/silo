@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The README opens with who silo is for: people who run a model file they have no reason to trust.
+  A new section says what silo is not: a filter, a service, a record of your prompts, a lock on the
+  model, or a sandbox for agents. [docs/WHY.md](docs/WHY.md) lists published incidents with model
+  files, loaders and exposed local servers, each with its source. The threat model says who the
+  adversary is. No behaviour changes.
 - `silo probe` keeps each result as a record, with the conditions it was measured under: kernel,
   Podman, OCI runtime, SELinux or AppArmor, seccomp settings, image IDs, and the config's and
   manifest's SHA-256. The probes are grouped under testable claims. A claim with nothing that passed

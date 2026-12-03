@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "silo"
 version = "0.1.0"
-description = "Defense-in-depth containment for local LLMs: no egress, no escape."
+description = "Run local models without trusting the download: no network, no access to your files, and probes you run yourself."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []  # stdlib only, on purpose: the containment tool must not widen the supply chain
