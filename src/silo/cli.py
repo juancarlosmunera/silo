@@ -242,7 +242,8 @@ def interesting_audit(entry: dict) -> bool:
 
 
 def format_audit(entry: dict, content: bool = False) -> str:
-    """One audit line for the terminal. Prompts and completions stay out unless content is asked for."""
+    """One audit line for the terminal. Prompts, completions and the text a rule matched stay out unless
+    content is asked for."""
     parts = [str(entry.get("ts", ""))]
     if entry.get("event"):
         parts.append(str(entry["event"]))
@@ -280,6 +281,9 @@ def format_audit(entry: dict, content: bool = False) -> str:
     if entry.get("event") == "audit_trimmed":
         parts.append(_trim_summary(entry))
     if content:
+        if isinstance(findings, list):  # the text a rule matched is a piece of the answer
+            parts.extend(f"{f.get('rule')} matched {json.dumps(str(f['match']), ensure_ascii=False)}"
+                         for f in findings if isinstance(f, dict) and f.get("match"))
         if "request" in entry:
             parts.append("request " + json.dumps(entry["request"], separators=(",", ":")))
         if "response_text" in entry:
@@ -557,7 +561,8 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("audit", help="show alerts from the audit log (prompts stay hidden unless --content)")
     s.add_argument("--all", action="store_true", help="show every record, not only alerts and refusals")
     s.add_argument("--content", action="store_true",
-                   help="include prompts and completions (only present when gateway.log_content is on)")
+                   help="include the text each alert matched, and prompts and completions (those two are only "
+                        "present when gateway.log_content is on)")
     sub.add_parser("images", help="show the local runtime and probe images and how to pin them (no network)")
     s = sub.add_parser("evidence", help="show what was tested, under which conditions, and what happened since")
     s.add_argument("--json", action="store_true", help="the same report as JSON, with SHA-256 of each file it cites")

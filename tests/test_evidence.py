@@ -214,6 +214,11 @@ class AuditSummaryTests(unittest.TestCase):
             {"ts": "t3", "method": "POST", "path": "/v1/chat/completions", "launch": a, "status": 200},
             {"ts": "t4", "method": "POST", "path": "/v1/chat/completions", "launch": a, "status": 502,
              "rejected": "completion blocked by silo output policy", "findings": [{"rule": "pipe_to_shell"}]},
+            {"ts": "t4b", "method": "POST", "path": "/v1/chat/completions", "launch": a, "status": 403,
+             "rejected": "answer withheld: pipe-to-shell", "withheld": ["pipe-to-shell"],
+             "findings": [{"rule": "pipe-to-shell", "severity": "high"}]},
+            {"ts": "t4c", "method": "POST", "path": "/v1/chat/completions", "launch": a, "status": 502,
+             "rejected": "model emitted tool calls while gateway.allow_tools = false"},
             {"ts": "t5", "event": "exec_refused", "launch": a, "refused": 1},
             {"ts": "t6", "event": "exec_refused", "launch": a, "refused": 10000},  # a sampled line: the running count
             {"ts": "t7", "event": "stop", "launch": a, "verified": True, "left_running": []},
@@ -228,7 +233,7 @@ class AuditSummaryTests(unittest.TestCase):
         first, second = summary["launches"]
         self.assertEqual((first["launch"], first["requests"], first["rejected"], first["withheld"],
                           first["with_findings"], first["exec_refusals"], first["stopped"]),
-                         (a, 2, 1, 1, 1, 10000, "verified"))
+                         (a, 4, 3, 2, 2, 10000, "verified"))  # withheld: a line from before the key, and one with it
         self.assertEqual(first["runtime_image_id"], "sha256:11")
         self.assertEqual((second["outcome"], second["stopped"], second["left_running"]),
                          ("failed", "left processes running", ["connector (pid 5)"]))

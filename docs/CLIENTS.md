@@ -50,6 +50,29 @@ with nothing but text can still cause a connection:
 - Treat the completion as untrusted text. The gateway's scanner withholds obvious shapes when
   `gateway.scanner` is `enforce`. It is a regex, and a capable model can write around it.
 
+## When an answer is withheld
+
+With `gateway.scanner = "enforce"`, an answer that matches a high-severity rule is not delivered.
+The client receives HTTP 403 and one JSON error. That is also what a client that asked for a stream
+receives:
+
+```json
+{"error": {"message": "Answer withheld by silo: it matched the rule pipe-to-shell (download piped straight into a shell). ...",
+           "type": "silo_gateway", "code": "answer_withheld", "rules": ["pipe-to-shell"]}}
+```
+
+- The message names the rule and says that this is the setting of whoever runs the silo. It does
+  not repeat the text that matched. That text is in the audit log, and `silo audit --content`
+  prints it.
+- The rules look for text that could act on a computer or a network, such as a download piped into
+  a shell or an image that a chat program would fetch on its own. They do not look at topics.
+- The status is 403 on purpose. Clients repeat a request that ends in a 5xx, and the OpenAI Python SDK
+  does it twice by default. Every repeat would be a whole generation that ends the same way. To tell
+  this refusal from the gateway's other 403s, check `error.code`.
+- Asking again may produce a different answer that passes. Asking differently is more likely to.
+- With `"monitor"`, the default, nothing is withheld. The answer is delivered and the match is
+  recorded.
+
 ## A browser client
 
 Requests that carry an `Origin` header are refused unless that exact origin is listed:

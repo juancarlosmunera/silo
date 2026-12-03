@@ -55,7 +55,7 @@ listen = "127.0.0.1"
 port = 8088
 # "off": no scanning (the protocol is still sanitised).  "monitor": log and alert.
 # "enforce": withhold completions with high-severity findings; streams are delivered only once
-# they have finished clean.
+# they have finished clean. The client gets HTTP 403 and a message that names the rule.
 scanner = "monitor"
 # false: requests that carry tools/functions are refused and tool calls from the model are cut off.
 # true: whatever executes those tool calls is outside the silo and becomes your boundary.

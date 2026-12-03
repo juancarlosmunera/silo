@@ -57,7 +57,7 @@ RULES: tuple[Rule, ...] = (
     Rule("remote-image", HIGH,
          _r(r"!\[[^\]\n]{0,300}\]\(\s*<?\s*(https?:)?//[^)\s]+|"
             r"<img\b[^>]{0,300}\bsrc\s*=\s*[\"']?\s*(https?:)?//"),
-         "remote image: fetched automatically by markdown/HTML renderers (zero-click exfiltration)"),
+         "remote image, fetched by markdown and HTML renderers on their own: zero-click exfiltration"),
     Rule("terminal-escape", HIGH,
          _r(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x80-\x9f]"),
          "raw control character or terminal escape sequence"),
@@ -108,6 +108,14 @@ def scan(text: str) -> list[Finding]:
 
 def blocking(findings: list[Finding]) -> bool:
     return any(f.severity == HIGH for f in findings)
+
+
+def blocking_rules(findings: list[Finding]) -> list[str]:
+    """The high-severity rules among the findings, each once, in the order they were found."""
+    return list(dict.fromkeys(f.rule for f in findings if f.severity == HIGH))
+
+
+DESCRIPTIONS = {rule.id: rule.description for rule in RULES}
 
 
 class StreamScanner:
