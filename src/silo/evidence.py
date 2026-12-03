@@ -45,6 +45,7 @@ class Claim:
     key: str
     statement: str
     probes: tuple[str, ...]  # exact probe names, or prefixes ending in "."
+    plain: str = ""  # the claim for a reader who does not know the terms. It never says more than the statement.
 
     def covers(self, probe: str) -> bool:
         return any(probe.startswith(p) if p.endswith(".") else probe == p for p in self.probes)
@@ -55,22 +56,33 @@ class Claim:
 CLAIMS = (
     Claim("network", "The runtime cannot reach a network: no interface but loopback, no route, no resolver, "
                      "and no socket family but AF_UNIX, also not through the compat syscall ABIs.",
-          ("net.", "abi.")),
+          ("net.", "abi."),
+          plain="It has no way to the internet or to your local network."),
     Claim("kernel", "The runtime cannot use the kernel interfaces silo denies (new namespaces, the mount API, "
                     "bpf, perf, ptrace and the rest), passes only the syscall arguments an inference server "
                     "uses, and cannot read kernel symbols, modules or boot parameters.",
-          ("sys.", "args.", "kernel.")),
+          ("sys.", "args.", "kernel."),
+          plain="The Linux kernel calls that escapes are built from are refused, and details of your kernel are "
+                "hidden from it."),
     Claim("privilege", "The runtime holds no privilege: an unprivileged UID, no capabilities, no_new_privs, "
                        "a seccomp filter, a mandatory access control label and its own PID namespace.",
-          ("proc.uid", "proc.capabilities", "proc.no_new_privs", "proc.seccomp", "proc.lsm", "proc.pid_namespace")),
+          ("proc.uid", "proc.capabilities", "proc.no_new_privs", "proc.seccomp", "proc.lsm", "proc.pid_namespace"),
+          plain="It runs with no administrator rights and cannot gain any. SELinux or AppArmor confines it, and "
+                "it sees no process but its own."),
     Claim("filesystem", "The runtime cannot write anywhere it could execute from, share a writable directory "
                         "with the host, run code from memory, or open a device or a terminal.",
-          ("fs.", "dev.")),
+          ("fs.", "dev."),
+          plain="It cannot save a program and then run it, on disk or in memory. It shares no writable folder "
+                "with your computer, and it has none of your devices and no terminal."),
     Claim("exec", "Once the runtime has started, no other program can be started in the sandbox.",
-          ("proc.exec_locked",)),
+          ("proc.exec_locked",),
+          plain="Once the model server is running, nothing else can be started in the box."),
     Claim("host", "No host socket, credential, secret or inherited environment is visible in the sandbox.",
-          ("host.", "proc.environment")),
-    Claim("limits", "Memory, process and file-descriptor limits are in force.", ("proc.cgroup_limits",)),
+          ("host.", "proc.environment"),
+          plain="It cannot see your home folder, your keys or passwords, or the sockets your other programs "
+                "listen on, and it inherits nothing from your shell."),
+    Claim("limits", "Memory, process and file-descriptor limits are in force.", ("proc.cgroup_limits",),
+          plain="Its memory and its number of processes are capped."),
 )
 UNCLAIMED_PREFIXES = ("meta.", "error.")  # the host line, and a probe that crashed (always WARN)
 
@@ -100,6 +112,65 @@ def claim_results(results: list[dict]) -> list[dict]:
 
 def counts_of(results: list[dict]) -> dict:
     return {s: sum(r["status"] == s for r in results) for s in ("PASS", "FAIL", "WARN", "SKIP", "INFO")}
+
+
+def plain_summary(results: list[dict], baseline: bool = False) -> list[str]:
+    """A probe run in plain words, for a reader who does not know the probe names.
+
+    A check is a probe that ran and gave a verdict: SKIP and INFO lines are not checks. A status
+    this code does not know is counted with the warnings, never with the passes. After the counts
+    comes one line for each claim that did not hold, so that a failure is explained and not only
+    counted. The baseline has no claims: they are statements about silo's sandbox.
+    """
+    ran = [r for r in results if r["status"] not in ("SKIP", "INFO")]
+    held = sum(r["status"] == "PASS" for r in ran)
+    through = sum(r["status"] == "FAIL" for r in ran)
+    unclear = len(ran) - held - through
+    skipped = sum(r["status"] == "SKIP" for r in results)
+    where = "an ordinary container, with none of silo's settings" if baseline else "the box the model gets"
+    subject = "The container" if baseline else "The box"
+    if not ran:
+        return [f"In plain words: no check ran in {where}, so nothing was measured."]
+    parts = [f"In plain words: {len(ran)} check{'s' if len(ran) != 1 else ''} ran in {where}."]
+    if held == len(ran):
+        parts.append(f"{subject} held on all of them.")
+    else:
+        parts.append(f"{subject} held on {held}.")
+        if through:
+            parts.append(f"{through} got through: what the check tried was allowed.")
+        if unclear:
+            parts.append(f"{unclear} {'was' if unclear == 1 else 'were'} weaker than intended or gave no clear answer.")
+    if skipped:
+        parts.append(f"{skipped} could not be run here.")
+    lines = [" ".join(parts)]
+    if not baseline:
+        lines += _claims_in_plain_words(results)
+    if baseline:
+        lines.append("Run `silo probe` to see the same checks in the box the model gets.")
+    elif through:
+        lines.append("`silo up` refuses to start while the newest probe record has a failure.")
+    elif unclear:
+        lines.append("The WARN lines above say what to look at.")
+    else:
+        lines.append("Run `silo probe --baseline` to see the same checks in an ordinary container.")
+    return lines
+
+
+PLAIN_VERDICTS = {"FAIL": "did not hold", "WARN": "needs a look", "NOT TESTED": "not tested"}
+
+
+def _claims_in_plain_words(results: list[dict], most: int = 4) -> list[str]:
+    """One line for each claim that is not simply holding, with the checks that say so."""
+    plain = {c.key: c.plain for c in CLAIMS}
+    lines = []
+    for claim in claim_results(results):
+        if claim["verdict"] == "PASS":
+            continue
+        names = [entry.split(" ", 1)[1] for entry in claim["not_passed"]]
+        shown = ", ".join(names[:most]) + (f" and {len(names) - most} more" if len(names) > most else "")
+        why = shown or "no check for it gave a verdict"  # every probe of the claim was skipped, or only informs
+        lines.append(f"  {PLAIN_VERDICTS[claim['verdict']]}: {plain[claim['claim']]} ({why})")
+    return lines
 
 
 # -------------------------------------------------------------------------------------- conditions

@@ -72,6 +72,22 @@ These are the numbers from the development machine. One probe is skipped in the 
 it has no model directory mounted. Stock Podman is a good default for software you trust. It is not
 built for software you assume is trying to leave.
 
+Each run ends with the counts and with the result in plain words, for example
+`In plain words: 76 checks ran in the box the model gets. The box held on all of them.` A check is
+a probe that ran and gave a verdict, so skipped probes are counted apart. A claim that did not
+hold, needs a look or was not tested gets a line of its own, in everyday words, with the probes
+that say so:
+
+```
+  did not hold: It has no way to the internet or to your local network. (net.dns, net.tcp_egress)
+```
+
+`--json` prints only the results.
+
+`silo probe --baseline` is the one probe run that uses a network. A stock container has one, and
+the probes in it look up `example.com` and connect to `1.1.1.1` to show that they can. The command
+says so before it starts.
+
 With `seccomp_action = "kill"`, every denied syscall in the probe output reads
 `process killed by seccomp (SIGSYS)`. That is how you confirm the filter itself is what stops the
 call, and not a capability check further in.

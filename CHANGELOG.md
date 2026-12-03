@@ -11,6 +11,10 @@
   Podman, OCI runtime, SELinux or AppArmor, seccomp settings, image IDs, and the config's and
   manifest's SHA-256. The probes are grouped under testable claims. A claim with nothing that passed
   is reported as not tested.
+- `silo probe` ends with the result in plain words: how many checks ran, on how many the box held,
+  and how many got through. A claim that did not hold is named in everyday words, with the probes
+  that say so. `silo probe --baseline` says before it starts that its container has a network and
+  what the probes in it reach.
 - The exec-lock probe is checked against the host. A pass that the supervisor outside the sandbox
   has no refusal on record for becomes a WARN.
 - `silo up` refuses to start when the newest probe record for the current conditions has a failed

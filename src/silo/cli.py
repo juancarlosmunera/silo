@@ -383,6 +383,9 @@ def cmd_pull_update(cfg: Config, ref: str) -> int:
 def cmd_probe(cfg: Config, args) -> int:
     if not args.json:
         _announce(cfg)
+    if args.baseline:  # the one probe run that uses a network: say so before it does
+        _note(f"silo[{cfg.name}] --baseline: an ordinary container has a network. The probes in it look up "
+              "example.com and connect to 1.1.1.1, to show that they can")
     run_id, started = evidence.new_id("probe"), evidence.now_utc()
     rc, results, refusals = runtime.probe(cfg, baseline=args.baseline, run_id=run_id)
     path = runtime.record_probe(cfg, run_id=run_id, started=started, baseline=args.baseline, results=results,
@@ -404,6 +407,9 @@ def cmd_probe(cfg: Config, args) -> int:
         for claim in evidence.claim_results(results):
             print(f" {_claim_mark(claim['verdict'])} {claim['claim']:<11} {claim['statement']}")
     print("\n" + "  ".join(f"{k}={v}" for k, v in counts.items()))
+    print()
+    for line in evidence.plain_summary(results, baseline=args.baseline):
+        print(safe_text(line))  # the lines can name probes, and probe names come out of the sandbox
     print(f"record: {path}")
     return rc
 
