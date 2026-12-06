@@ -72,6 +72,22 @@ These are the numbers from the development machine. One probe is skipped in the 
 it has no model directory mounted. Stock Podman is a good default for software you trust. It is not
 built for software you assume is trying to leave.
 
+Each run ends with the counts and with the result in plain words, for example
+`In plain words: 76 checks ran in the box the model gets. The box held on all of them.` A check is
+a probe that ran and gave a verdict, so skipped probes are counted apart. A claim that did not
+hold, needs a look or was not tested gets a line of its own, in everyday words, with the probes
+that say so:
+
+```
+  did not hold: It has no way to the internet or to your local network. (net.dns, net.tcp_egress)
+```
+
+`--json` prints only the results.
+
+`silo probe --baseline` is the one probe run that uses a network. A stock container has one, and
+the probes in it look up `example.com` and connect to `1.1.1.1` to show that they can. The command
+says so before it starts.
+
 With `seccomp_action = "kill"`, every denied syscall in the probe output reads
 `process killed by seccomp (SIGSYS)`. That is how you confirm the filter itself is what stops the
 call, and not a capability check further in.
@@ -192,6 +208,7 @@ there. The `silo` command and `bin/silo` do not look in the current directory.
 
 | Command | What it does |
 |---|---|
+| `silo setup MODEL.gguf [--allow-unknown]` | First run. Writes a config for the model (`~/.config/silo/silo.toml`, or the `--config` path, mode 0600), then checks the computer, downloads the images that are not here, records the model folder's fingerprint and runs the escape probes, stopping at the first step that fails. It refuses a folder that holds anything but model files, and a symbolic link. It never changes an existing config, never downloads an image that is here, and checks a folder recorded before against that record instead of recording it again. It does not start the model. A config at a path other than the default gets its `[silo] name` from the file's name. |
 | `silo doctor [--sealed]` | Checks the host (Podman, SELinux, cgroups, kernel settings) and your configuration, and lists what could be stricter. `--sealed` also proves that the host itself cannot reach the network. |
 | `silo pull [--update TAG]` | Pulls the runtime and probe images and prints how to pin them. `--update TAG` pulls that tag, runs the escape probes, and prints the new image ID. A tag that `silo up` already uses is pointed back at the previous image. silo never pulls at launch. |
 | `silo images` | Shows the local images and how to pin them, without touching the network. |
@@ -351,6 +368,12 @@ so it does not cover SELinux: run `silo probe` and `silo probe --baseline` on yo
 when you change anything in `sandbox.py`, `seccomp.py`, `runtime.py`, `connector.py` or
 `execlock.py`.
 
+`tests/test_network_claim.py` reads silo's own source and fails when it gains a way to reach
+outside the machine: a new networking import, a socket that is not `AF_UNIX`, another
+`podman pull`, or a program that fetches. Four commands reach outside today, and each is one you
+ask for: `silo setup` (only for an image that is not here yet), `silo pull`, `silo doctor --sealed`
+and `silo probe --baseline`. silo has no telemetry and no update check. The test is a tripwire for honest changes, not a proof.
+
 ```
 src/silo/sandbox.py     the podman flags, and the check that refuses to launch without them
 src/silo/seccomp.py     profile hardening, with the reason for every denied syscall
@@ -369,6 +392,7 @@ bin/silo-vm             creates and runs a local VM with no network device
 src/silo/apparmor.py    AppArmor on hosts without SELinux: detection, and the runtime wrapper that sets the profile
 host/                   optional root-level hardening: firewall rules, sysctls, the AppArmor profile
 examples/               annotated configuration, systemd unit
+docs/WHY.md             published incidents with model files, loaders and local servers
 docs/THREAT_MODEL.md    assumptions, controls, residual risk
 docs/VPS.md             deploying on a rented server, step by step
 docs/LOCAL_VM.md        a second kernel on your own machine: silo inside a VM

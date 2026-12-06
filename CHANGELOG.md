@@ -2,10 +2,19 @@
 
 ## Unreleased
 
+- The README opens with who silo is for: people who run a model file they have no reason to trust.
+  A new section says what silo is not: a filter, a service, a record of your prompts, a lock on the
+  model, or a sandbox for agents. [docs/WHY.md](docs/WHY.md) lists published incidents with model
+  files, loaders and exposed local servers, each with its source. The threat model says who the
+  adversary is. No behaviour changes.
 - `silo probe` keeps each result as a record, with the conditions it was measured under: kernel,
   Podman, OCI runtime, SELinux or AppArmor, seccomp settings, image IDs, and the config's and
   manifest's SHA-256. The probes are grouped under testable claims. A claim with nothing that passed
   is reported as not tested.
+- `silo probe` ends with the result in plain words: how many checks ran, on how many the box held,
+  and how many got through. A claim that did not hold is named in everyday words, with the probes
+  that say so. `silo probe --baseline` says before it starts that its container has a network and
+  what the probes in it reach.
 - The exec-lock probe is checked against the host. A pass that the supervisor outside the sandbox
   has no refusal on record for becomes a WARN.
 - `silo up` refuses to start when the newest probe record for the current conditions has a failed
@@ -42,6 +51,14 @@
   except the directories podman and silo write, and a limited set of socket families.
 - [docs/CLIENTS.md](docs/CLIENTS.md) is how to point a chat client at the gateway without handing the
   model's text a network.
+- A unit test reads silo's source and fails when it gains a way to reach outside the machine. Today
+  that is `silo setup` (for an image that is not here yet), `silo pull`, `silo doctor --sealed` and
+  `silo probe --baseline`, and nothing else: no telemetry and no update check.
+- `silo setup MODEL.gguf` is the first run in one command. It writes a config for the model, then
+  checks the computer, downloads the images that are not here, records the model folder's
+  fingerprint and runs the escape probes, stopping at the first step that fails. It refuses a
+  folder that holds anything but model files, and says how to move the model into one of its own.
+  It never changes an existing config, and it does not start the model: `silo up` still never pulls.
 
 ## 0.1.0
 

@@ -411,5 +411,145 @@ class ReportingTests(unittest.TestCase):
         self.assertIn("provoked by a probe run", line)
 
 
+ONE_PER_CLAIM = ("net.dns", "sys.bpf", "proc.uid", "fs.rootfs_readonly", "proc.exec_locked", "host.sockets",
+                 "proc.cgroup_limits")
+
+
+def statuses(**counts):
+    return [result(f"net.p{i}_{status}", status) for status, n in counts.items() for i in range(n)]
+
+
+def run_of(**changes):
+    """A probe run with one check under every claim. `net__dns="FAIL"` changes one, a new name adds one."""
+    run = {probe: "PASS" for probe in ONE_PER_CLAIM}
+    run.update({name.replace("__", "."): status for name, status in changes.items()})
+    return [result(probe, status) for probe, status in run.items()]
+
+
+class PlainSummaryTests(unittest.TestCase):
+    def test_every_claim_has_a_sentence_in_plain_words(self):
+        sentences = [claim.plain for claim in evidence.CLAIMS]
+        self.assertEqual(len(set(sentences)), len(evidence.CLAIMS))
+        for claim in evidence.CLAIMS:
+            self.assertTrue(claim.plain.endswith("."), claim.key)
+            for term in ("runtime", "sandbox", "seccomp", "syscall", "AF_UNIX", "namespace", "UID"):
+                self.assertNotIn(term, claim.plain, claim.key)
+
+    def test_a_clean_run_says_the_box_held_on_all_of_them(self):
+        lines = evidence.plain_summary(run_of() + statuses(PASS=69))
+        self.assertEqual(lines, [
+            "In plain words: 76 checks ran in the box the model gets. The box held on all of them.",
+            "Run `silo probe --baseline` to see the same checks in an ordinary container."])
+
+    def test_a_claim_that_did_not_hold_is_named_in_plain_words(self):
+        lines = evidence.plain_summary(run_of(net__dns="FAIL", net__tcp_egress="FAIL", proc__lsm="WARN"))
+        self.assertEqual(lines, [
+            "In plain words: 9 checks ran in the box the model gets. The box held on 6. 2 got through: what the "
+            "check tried was allowed. 1 was weaker than intended or gave no clear answer.",
+            "  did not hold: It has no way to the internet or to your local network. (net.dns, net.tcp_egress)",
+            "  needs a look: It runs with no administrator rights and cannot gain any. SELinux or AppArmor confines "
+            "it, and it sees no process but its own. (proc.lsm)",
+            "`silo up` refuses to start while the newest probe record has a failure."])
+
+    def test_a_claim_with_nothing_that_passed_is_reported_as_not_tested(self):
+        lines = evidence.plain_summary(run_of(proc__cgroup_limits="INFO"))
+        self.assertEqual(lines[0], "In plain words: 6 checks ran in the box the model gets. The box held on all of them.")
+        self.assertEqual(lines[1], "  not tested: Its memory and its number of processes are capped. "
+                                   "(no check for it gave a verdict)")
+        self.assertEqual(len(lines), 3)
+
+    def test_a_run_with_only_warnings_points_at_them(self):
+        lines = evidence.plain_summary(run_of(proc__lsm="WARN"))
+        self.assertIn("The box held on 7. 1 was weaker than intended or gave no clear answer.", lines[0])
+        self.assertTrue(lines[1].startswith("  needs a look: It runs with no administrator rights"), lines[1])
+        self.assertEqual(lines[2], "The WARN lines above say what to look at.")
+
+    def test_a_long_list_of_checks_is_cut_short(self):
+        failed = {f"net__socket_{i}": "FAIL" for i in range(6)}
+        lines = evidence.plain_summary(run_of(**failed))
+        self.assertTrue(lines[1].endswith("(net.socket_0, net.socket_1, net.socket_2, net.socket_3 and 2 more)"), lines[1])
+
+    def test_the_baseline_names_the_container_and_points_back_at_the_box(self):
+        lines = evidence.plain_summary(statuses(PASS=27, FAIL=41, WARN=7, SKIP=1), baseline=True)
+        self.assertEqual(lines, [
+            "In plain words: 75 checks ran in an ordinary container, with none of silo's settings. The container "
+            "held on 27. 41 got through: what the check tried was allowed. 7 were weaker than intended or gave no "
+            "clear answer. 1 could not be run here.",
+            "Run `silo probe` to see the same checks in the box the model gets."])
+
+    def test_skipped_and_informational_lines_are_not_checks(self):
+        text = evidence.plain_summary(run_of(fs__models_readonly="SKIP", meta__host="INFO"))[0]
+        self.assertEqual(text, "In plain words: 7 checks ran in the box the model gets. The box held on all of them. "
+                               "1 could not be run here.")
+
+    def test_one_check_is_singular(self):
+        self.assertIn("1 check ran", evidence.plain_summary(statuses(PASS=1))[0])
+
+    def test_a_status_nobody_knows_is_never_counted_as_held(self):
+        text = evidence.plain_summary(run_of(net__new="MAYBE"))[0]
+        self.assertIn("8 checks ran", text)
+        self.assertIn("The box held on 7.", text)
+        self.assertIn("1 was weaker than intended or gave no clear answer.", text)
+
+    def test_a_run_with_no_checks_claims_nothing(self):
+        self.assertEqual(evidence.plain_summary(statuses(SKIP=5)),
+                         ["In plain words: no check ran in the box the model gets, so nothing was measured."])
+        self.assertEqual(len(evidence.plain_summary([], baseline=True)), 1)
+
+
+class ProbeCommandTests(unittest.TestCase):
+    def run_probe(self, results, **flags):
+        import argparse
+        import contextlib
+        import io
+        args = argparse.Namespace(**{"baseline": False, "json": False, "quiet": False, **flags})
+        out, err = io.StringIO(), io.StringIO()
+        rc = 1 if any(r["status"] == "FAIL" for r in results) else 0
+        with mock.patch.object(runtime, "probe", return_value=(rc, results, None)), \
+                mock.patch.object(runtime, "record_probe", return_value=Path("/state/probe-1.json")), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(cli.cmd_probe(Config(name="t"), args), rc)
+        return out.getvalue(), err.getvalue()
+
+    def test_the_run_ends_in_plain_words_before_the_record_path(self):
+        out, err = self.run_probe(run_of())
+        self.assertEqual(out.strip().splitlines()[-5:], [
+            "PASS=7  FAIL=0  WARN=0  SKIP=0",
+            "",
+            "In plain words: 7 checks ran in the box the model gets. The box held on all of them.",
+            "Run `silo probe --baseline` to see the same checks in an ordinary container.",
+            "record: /state/probe-1.json"])
+        self.assertNotIn("--baseline:", err)
+
+    def test_quiet_keeps_the_plain_words(self):
+        out, _err = self.run_probe(run_of(net__dns="FAIL"), quiet=True)
+        self.assertNotIn("sys.bpf", out)
+        self.assertIn(" FAIL net.dns", out)
+        self.assertIn("In plain words: 7 checks ran", out)
+        self.assertIn("  did not hold: It has no way to the internet or to your local network. (net.dns)", out)
+
+    def test_a_probe_name_cannot_write_to_the_terminal_through_the_summary(self):
+        out, _err = self.run_probe(run_of(**{"net__\x1b[2Jx": "FAIL"}))
+        self.assertNotIn("\x1b", out)
+        self.assertIn("(net.\\x1b[2Jx)", out)
+
+    def test_json_output_is_still_only_the_results(self):
+        results = run_of()
+        out, _err = self.run_probe(results, json=True)
+        self.assertEqual(json.loads(out), results)
+
+    def test_the_baseline_says_that_it_uses_the_network_before_it_does(self):
+        out, err = self.run_probe(statuses(PASS=1, FAIL=2), baseline=True)
+        self.assertIn("--baseline: an ordinary container has a network", err)
+        self.assertIn("ordinary container, with none of silo's settings", out)
+        self.assertNotIn("did not hold", out)  # claims are statements about silo's sandbox
+        # the note names what the probes reach; keep it true to the probe source
+        source = PROBES.read_text()
+        for target in ("example.com", "1.1.1.1"):
+            self.assertIn(target, err)
+            self.assertIn(f'"{target}"', source)
+        _out, err = self.run_probe(statuses(PASS=1), baseline=True, json=True)
+        self.assertIn("--baseline: an ordinary container has a network", err)
+
 if __name__ == "__main__":
     unittest.main()
